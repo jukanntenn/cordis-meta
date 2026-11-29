@@ -1,0 +1,228 @@
+"""Port of ``packages/core/tests/utils.ts``."""
+
+from __future__ import annotations
+
+import asyncio
+import enum
+import functools
+import inspect
+from typing import Any, NamedTuple
+
+from cordis import Context, Tracker
+
+event = "custom-event"
+
+
+class Deferred:
+    """`Promise.withResolvers()`: a future together with its resolve and reject."""
+
+    def __init__(self) -> None:
+        self.promise: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+
+    def resolve(self, value: Any = None) -> None:
+        if not self.promise.done():
+            self.promise.set_result(value)
+
+    def reject(self, error: BaseException) -> None:
+        if not self.promise.done():
+            self.promise.set_exception(error)
+
+
+async def race(*awaitables: Any) -> Any:
+    """`Promise.race([...])`, which rejects with the first rejection."""
+    tasks = [asyncio.ensure_future(awaitable) for awaitable in awaitables]
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            if task.exception() is not None:
+                raise task.exception()
+        return next(iter(done)).result()
+    finally:
+        for task in tasks:
+            task.cancel()
+
+
+class SymbolType(enum.Enum):
+    """The enum behind `Symbol`: its members print the way JS symbols do."""
+
+    def __str__(self) -> str:
+        return f"Symbol({self.value})"
+
+
+class Symbol:
+    """JS: a `Symbol`, i.e. an event name that is not a string. An `enum` member is what Python has
+    in its place, and the framework treats one as a primitive, not as a dispatch `thisArg`."""
+
+    def __new__(cls, description: str = "") -> SymbolType:
+        return enum.Enum("Symbol", {description: description}, type=SymbolType)[description]
+
+
+_probing = 0
+
+
+async def flush() -> None:
+    """Let every callback that is ready run.
+
+    A macrotask boundary does as much in JS, so this is what `await sleep()` and
+    `await setImmediate()` amount to.
+
+    The loop is quiet once nothing but the probes of the flushes in flight is left in its queue, so
+    that flushes nested in one another do not keep each other going.
+    """
+    global _probing
+    loop = asyncio.get_running_loop()
+    _probing += 1
+    try:
+        while len(loop._ready) > _probing - 1:  # ty: ignore[missing-attribute]
+            await asyncio.sleep(0)
+    finally:
+        _probing -= 1
+
+
+async def sleep(ms: float = 0) -> None:
+    """`setTimeout(resolve, ms)`."""
+    await flush()
+    if ms:
+        await asyncio.sleep(ms / 1000)
+
+
+async def set_immediate() -> None:
+    await flush()
+
+
+async def advance(ms: float) -> None:
+    """`vi.advanceTimersByTimeAsync(ms)`: run under `@pytest.mark.looptime`."""
+    await asyncio.sleep(ms / 1000)
+    await flush()
+
+
+async def run_all_timers() -> None:
+    """`vi.runAllTimersAsync()`: fire every pending timer, including those scheduled later."""
+    loop = asyncio.get_running_loop()
+    while True:
+        await flush()
+        scheduled = [handle for handle in loop._scheduled if not handle.cancelled()]  # ty: ignore[missing-attribute]
+        if not scheduled:
+            return
+        await asyncio.sleep(max(0, min(handle.when() for handle in scheduled) - loop.time()))
+
+
+@functools.cache
+def _max_arity(callback: Any) -> int | None:
+    try:
+        parameters = inspect.signature(callback).parameters.values()
+    except (TypeError, ValueError):
+        return None
+    count = 0
+    for parameter in parameters:
+        if parameter.kind == inspect.Parameter.VAR_POSITIONAL:
+            return None
+        if parameter.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            count += 1
+    return count
+
+
+class Call(NamedTuple):
+    args: tuple[Any, ...]
+    kwargs: dict[str, Any]
+
+
+class Fn:
+    """`mock.fn()`: a recording function.
+
+    It is a plain callable on purpose: a `Mock` invents a value for any attribute, including the
+    `name`, `inject` and `Config` that make a component, and it cannot stand in for hooks that the
+    framework calls without arguments.
+    """
+
+    def __init__(self, implementation: Any = None) -> None:
+        # the name of the mocks of the JS suite
+        self.__name__ = "original"
+        self.calls: list[Call] = []
+        self._implementation = implementation
+        self._once: list[Any] = []
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        self.calls.append(Call(args, kwargs))
+        implementation = self._once.pop(0) if self._once else self._implementation
+        if implementation is None:
+            return None
+        # JS leaves out the arguments the implementation does not declare
+        arity = _max_arity(implementation)
+        if arity is not None and arity < len(args):
+            args = args[:arity]
+        return implementation(*args, **kwargs)
+
+    @property
+    def call_count(self) -> int:
+        return len(self.calls)
+
+    @property
+    def call_args_list(self) -> list[Call]:
+        return self.calls
+
+    def reset_mock(self) -> None:
+        self.calls.clear()
+
+    def mock_implementation(self, implementation: Any) -> None:
+        self._implementation = implementation
+
+    def mock_implementation_once(self, implementation: Any) -> None:
+        self._once.append(implementation)
+
+
+def mock(implementation: Any = None) -> Fn:
+    """`mock.fn(implementation)`."""
+    return Fn(implementation)
+
+
+class Session:
+    def __init__(self, flag: bool) -> None:
+        self.flag = flag
+
+    def filter(self, context: Context) -> bool:
+        if not context.filter:
+            return True
+        return context.filter(self)
+
+
+class Filter:
+    def __init__(self, flag: bool) -> None:
+        self.flag = flag
+
+        def filter(session: Session) -> bool:
+            # basic parity check
+            return session.flag == flag
+
+        self.filter = filter
+
+
+class Counter:
+    tracker = Tracker(associate="counter", property="ctx")
+
+    def __init__(self, ctx: Context) -> None:
+        self.ctx = ctx
+        self.value = 0
+
+    def increase(self) -> Any:
+        def effect() -> Any:
+            self.value += 1
+
+            def dispose() -> None:
+                self.value -= 1
+
+            return dispose
+
+        return self.ctx.effect(effect)
+
+
+def get_hook_snapshot(ctx: Context) -> dict[str, int]:
+    result: dict[str, int] = {}
+    # every name, so that symbol-named events are visible to the leak checks
+    for name, callbacks in ctx.events._hooks.items():
+        if callbacks:
+            result[str(name)] = len(callbacks)
+    return result

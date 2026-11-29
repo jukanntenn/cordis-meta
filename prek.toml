@@ -1,0 +1,28 @@
+# See https://prek.j178.dev for more information.
+#
+# The tools run through uv, so that a commit is checked with the very versions uv.lock pins, on
+# every machine and in CI alike. `--locked` keeps a run from re-locking a stale uv.lock on the way,
+# which would hide the very staleness the `uv lock` hook below is meant to report.
+
+[[repos]]
+repo = "builtin"
+hooks = [
+  { id = "trailing-whitespace" },
+  { id = "end-of-file-fixer" },
+  { id = "mixed-line-ending" },
+  { id = "check-added-large-files" },
+  { id = "check-case-conflict" },
+  { id = "check-merge-conflict" },
+  { id = "check-toml" },
+  { id = "check-yaml" },
+]
+
+[[repos]]
+repo = "local"
+hooks = [
+  { id = "ruff-check", name = "ruff check", language = "system", entry = "uv run --locked ruff check --fix", types = ["python"] },
+  { id = "ruff-format", name = "ruff format", language = "system", entry = "uv run --locked ruff format", types = ["python"] },
+  # ty checks the whole project: what it reports on one file depends on the others
+  { id = "ty", name = "ty check", language = "system", entry = "uv run --locked ty check", pass_filenames = false },
+  { id = "uv-lock", name = "uv lock", language = "system", entry = "uv lock --check", pass_filenames = false, files = '^(uv\.lock|pyproject\.toml|uv\.toml)$' },
+]

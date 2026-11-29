@@ -1,0 +1,12 @@
+# environments and tool caches
+.venv/
+.ruff_cache/
+.pytest_cache/
+.coverage
+__pycache__/
+*.pyc
+
+# build output
+dist/
+
+.local/

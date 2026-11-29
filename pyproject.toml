@@ -1,0 +1,78 @@
+[project]
+name = "cordis-py"
+version = "0.1.0rc1"
+description = "Meta-framework of spatiotemporal composability"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Shigma", email = "shigma10826@gmail.com" }]
+maintainers = [{ name = "jukanntenn", email = "jukanntenn@outlook.com" }]
+requires-python = ">=3.12"
+dependencies = ["typing-extensions>=4.12"]
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "cordis"
+
+[dependency-groups]
+dev = [
+    "coverage>=7.17.5",
+    "looptime>=0.9",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "pytest-cov>=7.1.0",
+    "ruff>=0.17.6",
+    "ty>=0.0.112",
+]
+
+[tool.pytest.ini_options]
+# `strict` needs pytest 9.2, which is also the lowest version the dev group installs
+minversion = "9.2.0"
+addopts = ["--cov=cordis", "--cov-report=term-missing"]
+testpaths = ["tests"]
+strict = true
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+# The set the ruff guidelines recommend, plus pytest-style checks and ruff's own rules.
+select = [
+    # pycodestyle
+    "E",
+    "W",
+    # Pyflakes
+    "F",
+    # pyupgrade
+    "UP",
+    # flake8-bugbear
+    "B",
+    # flake8-simplify
+    "SIM",
+    # isort
+    "I",
+    # flake8-pytest-style
+    "PT",
+    # Ruff-specific rules
+    "RUF",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Components declare their static members (`inject`, `Config`, `tracker`) the way the JS suite does,
+# and an expression statement asserts that an access does not throw.
+"tests/**" = ["RUF012", "B018"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["cordis"]
+
+[tool.coverage.run]
+branch = true
+
+[tool.coverage.report]
+skip_covered = true
