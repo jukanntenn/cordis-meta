@@ -12,7 +12,7 @@ uv build [--clear]
 # 冒烟检查：在隔离环境里安装 wheel 并导入
 uv run --isolated --no-project --with dist/*.whl python -c "import cordis"
 # 对打包出的 wheel 跑全量测试（-o addopts="" 关掉覆盖率，--with 在隔离环境现装测试工具）
-uv run --isolated --no-project --with "dist/*.whl" --with "pytest>=9.2" \
+uv run --isolated --no-project --with dist/*.whl --with "pytest>=9.2" \
     --with "pytest-asyncio>=1.5" --with "looptime>=0.9" \
     pytest tests -o addopts="" -q -p no:cacheprovider
 ```
