@@ -1,19 +1,21 @@
-# cordis-py
+# cordis-meta
 
 A Python port of [cordis](https://github.com/cordiverse/cordis) core: a meta-framework of
 spatiotemporal composability.
 
-`cordis-py` re-implements `packages/core` of the upstream repository in Python on top of
+`cordis-meta` re-implements `packages/core` of the upstream repository in Python on top of
 `asyncio`. It provides the plugin lifecycle, dependency injection and the event bus of cordis.
 See [PORTING.md](PORTING.md) for the porting principles and the JS → Python mapping.
 
-**cordis-py is under active development. The API is not yet stable and may change without notice.**
+**cordis-meta is under active development. The API is not yet stable and may change without notice.**
 
 ## Installation
 
 ```bash
-uv add cordis-py
+uv add cordis-meta
 ```
+
+The distribution is named `cordis-meta` and imported as `cordis`.
 
 ## Usage
 

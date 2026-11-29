@@ -27,7 +27,7 @@
 | 异步模型    | asyncio                                              |
 | Python 版本 | 3.12 及以上                                          |
 | 命名        | 保留原名，改为蛇形；本来就是小写单词的不变           |
-| 包名        | PyPI 包名 `cordis-py`，导入写 `import cordis`        |
+| 包名        | PyPI 包名 `cordis-meta`，导入写 `import cordis`    |
 | 取服务      | `ctx.database` 和 `ctx.get('database')` 两种写法并存 |
 
 ## 技术栈

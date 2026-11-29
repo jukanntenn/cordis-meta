@@ -1,5 +1,5 @@
 [project]
-name = "cordis-py"
+name = "cordis-meta"
 version = "0.1.0rc1"
 description = "Meta-framework of spatiotemporal composability"
 readme = "README.md"
