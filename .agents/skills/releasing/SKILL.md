@@ -1,7 +1,7 @@
 ---
 name: releasing
 description: >
-  Execute the cordis-py release process (PyPI project `cordis-meta`): publish a new version to
+  Execute the cordis-meta release process (PyPI project `cordis-meta`): publish a new version to
   PyPI, create a release, bump version numbers, "release v0.1.0", "publish a new version",
   "cut a release", "发个版", "发布新版本", "准备发版", or CHANGELOG updates combined
   with version bumping in this project.
@@ -72,8 +72,8 @@ release.yml 必须具备 deployment.md 描述的结构：`v*` 触发、build/pub
 
 首次发布还需（非首次跳过）：
 
-1. GitHub environment `pypi` 已创建：`gh api repos/jukanntenn/cordis-py/environments/pypi --jq .name`，404 → 报告并去 Settings → Environments 创建
-2. PyPI pending publisher 已登记：无 API 可查，请用户在 https://pypi.org/manage/account/publishing/ 核对五字段（项目名 `cordis-meta`、owner `jukanntenn`、repository `cordis-py`、workflow `release.yml`、environment `pypi`）；缺任一项 → STOP 等登记完成
+1. GitHub environment `pypi` 已创建：`gh api repos/jukanntenn/cordis-meta/environments/pypi --jq .name`，404 → 报告并去 Settings → Environments 创建
+2. PyPI pending publisher 已登记：无 API 可查，请用户在 https://pypi.org/manage/account/publishing/ 核对五字段（项目名 `cordis-meta`、owner `jukanntenn`、repository `cordis-meta`、workflow `release.yml`、environment `pypi`）；缺任一项 → STOP 等登记完成
 
 ## 落地与发布
 
@@ -87,7 +87,7 @@ git tag -l "vX.Y.ZrcN"                      # 必须恰好返回该 tag；已存
 git push origin vX.Y.ZrcN                   # 被拒 → 报告，STOP
 ```
 
-tag 打在 main 上的发布提交；推 tag（而非推分支）才触发发布，发布同意已取得，此处不再停顿。随后给出监控地址：Actions `https://github.com/jukanntenn/cordis-py/actions/workflows/release.yml`、PyPI `https://pypi.org/project/cordis-meta/`。
+tag 打在 main 上的发布提交；推 tag（而非推分支）才触发发布，发布同意已取得，此处不再停顿。随后给出监控地址：Actions `https://github.com/jukanntenn/cordis-meta/actions/workflows/release.yml`、PyPI `https://pypi.org/project/cordis-meta/`。
 
 ## 发布后验证
 

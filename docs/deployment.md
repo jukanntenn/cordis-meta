@@ -60,7 +60,7 @@ uv run --isolated --no-project \
 首次发布前的一次性配置：
 
 1. 仓库 Settings → Environments 创建 `pypi`（可按需加保护规则）。
-2. `cordis-meta` 目前在正式 PyPI 上尚不存在，需要先登记 pending publisher：登录 pypi.org → 账户设置 → Publishing → Add pending publisher，填项目名 `cordis-meta`、owner `jukanntenn`、repository `cordis-py`、workflow 文件名 `release.yml`、environment `pypi`。首次 tag 发布会自动创建项目；项目建立后，trusted publisher 移到项目设置里管理。若项目已存在，则直接在项目设置 → Publishing 里添加 trusted publisher。
+2. `cordis-meta` 目前在正式 PyPI 上尚不存在，需要先登记 pending publisher：登录 pypi.org → 账户设置 → Publishing → Add pending publisher，填项目名 `cordis-meta`、owner `jukanntenn`、repository `cordis-meta`、workflow 文件名 `release.yml`、environment `pypi`。首次 tag 发布会自动创建项目；项目建立后，trusted publisher 移到项目设置里管理。若项目已存在，则直接在项目设置 → Publishing 里添加 trusted publisher。
 
 正式发布走 Trusted Publishing，仓库里不存任何长期凭证。`.github/workflows/release.yml` 在 push `v*` tag 时触发，分两个 job 以缩小攻击面：
 
