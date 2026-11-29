@@ -49,6 +49,9 @@ uv run ruff check .
 uv run ty check
 ```
 
+See [docs/development.md](docs/development.md) for the full development guide and
+[docs/deployment.md](docs/deployment.md) for building and publishing.
+
 ## License
 
 [MIT](LICENSE)
