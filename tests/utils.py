@@ -5,12 +5,34 @@ from __future__ import annotations
 import asyncio
 import enum
 import functools
+import gc
 import inspect
 from typing import Any, NamedTuple
 
-from cordis import Context, Tracker
+from cordis import Context, Exporter, LoggerLevel, Message, Tracker
 
 event = "custom-event"
+
+
+class Unhandled:
+    """`process.on('unhandledRejection', ...)`: the failures that nobody asked for, as the event
+    loop reports them.
+
+    A rejected future is only reported once it is garbage collected, so `collect()` runs before a
+    check on `calls`.
+    """
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.loop = asyncio.get_running_loop()
+        self.previous = self.loop.get_exception_handler()
+        self.loop.set_exception_handler(lambda loop, context: self.calls.append(context))
+
+    def collect(self) -> None:
+        gc.collect()
+
+    def off(self) -> None:
+        self.loop.set_exception_handler(self.previous)
 
 
 class Deferred:
@@ -105,6 +127,33 @@ async def run_all_timers() -> None:
         if not scheduled:
             return
         await asyncio.sleep(max(0, min(handle.when() for handle in scheduled) - loop.time()))
+
+
+class Logs:
+    """The messages that `capture_logs()` collects, by their type."""
+
+    error: list[Message]
+    warn: list[Message]
+    info: list[Message]
+    debug: list[Message]
+
+    def __init__(self) -> None:
+        self.error = []
+        self.warn = []
+        self.info = []
+        self.debug = []
+
+
+def capture_logs(ctx: Context) -> Logs:
+    """`captureLogs(ctx)`: collect the messages that `ctx` logs, grouped by their type."""
+    logs = Logs()
+    ctx.logger.exporter(
+        Exporter(
+            levels={"default": LoggerLevel.DEBUG},
+            export=lambda message: getattr(logs, message.type).append(message),
+        )
+    )
+    return logs
 
 
 @functools.cache

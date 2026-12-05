@@ -25,31 +25,35 @@ from typing_extensions import deprecated
 
 from .fiber import Disposable, Fiber, resolve_config
 from .utils import (
+    SIGNALS,
     DisposableList,
     Tracker,
     call,
     eager,
     ensure_task,
     get_filter,
+    is_nullable,
     is_object,
     max_arity,
+    on_settled,
     settle,
 )
 
 if TYPE_CHECKING:
     from .context import Context
 
-__all__ = [
-    "DispatchMode",
-    "EventOptions",
-    "EventsService",
-    "Hook",
-    "is_bailed",
-]
+__all__ = ["DispatchMode", "EventOptions", "EventsService", "Hook"]
 
 
-def is_bailed(value: Any) -> bool:
-    return value is not None and value is not False
+def _aggregate(name: Any, errors: list[BaseException]) -> None:
+    """JS: ``aggregate()``: the failures of the listeners of `name`, thrown together, if there are
+    any."""
+    if not errors:
+        return
+    label = f'"{name}"' if isinstance(name, str) else str(name)
+    # JS: `new AggregateError(errors, ...)`, whatever its members: a `BaseExceptionGroup` is an
+    # `ExceptionGroup` once every member is an `Exception`
+    raise BaseExceptionGroup(f"one or more listeners of event {label} failed", errors)
 
 
 type DispatchMode = Literal["emit", "parallel", "serial", "bail", "waterfall"]
@@ -181,17 +185,27 @@ class EventsService:
             asyncio.gather(*(eager(run(hook)) for hook in hooks), return_exceptions=True)
         )
         errors = [result for result in results if isinstance(result, BaseException)]
-        if not errors:
-            return
-        label = str(name) if not isinstance(name, str) else f'"{name}"'
-        raise ExceptionGroup(f"one or more listeners of event {label} failed", errors)
+        _aggregate(name, errors)
 
     def emit(self, *args: Any) -> None:
         args_ = list(args)
-        this_arg, hooks, _ = self._resolve("emit", args_)
+        this_arg, hooks, name = self._resolve("emit", args_)
+        errors: list[BaseException] = []
         for hook in hooks:
-            if not hook.removed:
-                apply_hook(hook, this_arg, args_)
+            if hook.removed:
+                continue
+            try:
+                result = apply_hook(hook, this_arg, args_)
+                if is_object(result):
+                    # the failure of an async listener is logged with the context that registered it
+                    on_settled(
+                        result, on_failure=lambda error, ctx=hook.ctx: ctx.logger.error(error)
+                    )
+            except BaseException as error:
+                if isinstance(error, SIGNALS):
+                    raise
+                errors.append(error)
+        _aggregate(name, errors)
 
     async def serial(self, *args: Any) -> Any:
         args_ = list(args)
@@ -200,7 +214,7 @@ class EventsService:
             if hook.removed:
                 continue
             result = await settle(apply_hook(hook, this_arg, args_))
-            if is_bailed(result):
+            if not is_nullable(result):
                 return result
         return None
 
@@ -211,7 +225,7 @@ class EventsService:
             if hook.removed:
                 continue
             result = apply_hook(hook, this_arg, args_)
-            if is_bailed(result):
+            if not is_nullable(result):
                 return result
         return None
 

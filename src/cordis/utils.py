@@ -708,6 +708,75 @@ def resolve(future: asyncio.Future[Any] | None) -> None:
         future.set_result(None)
 
 
+def reject(future: asyncio.Future[Any] | None, error: BaseException) -> None:
+    """Reject a future stored as one (JS: ``reject(error)``); a settled one is left as it is."""
+    if future is not None and not future.done():
+        future.set_exception(error)
+
+
+def rejected(error: BaseException) -> asyncio.Future[Any]:
+    """JS: ``Promise.reject(error)``."""
+    future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+    future.set_exception(error)
+    return future
+
+
+def mark_handled(future: asyncio.Future[Any]) -> None:
+    """JS: ``promise.catch(() => {})``: a failure that nobody asks for is not reported, while a
+    later `await` still observes it."""
+
+    def retrieved(finished: asyncio.Future[Any]) -> None:
+        if not finished.cancelled():
+            finished.exception()
+
+    future.add_done_callback(retrieved)
+
+
+def on_settled(
+    value: Any,
+    on_success: Callable[[Any], None] | None = None,
+    on_failure: Callable[[BaseException], None] | None = None,
+) -> None:
+    """JS: ``Promise.resolve(value).then(on_success, on_failure)``.
+
+    A handler runs once `value` has settled, in a later turn of the event loop when it has settled
+    already, as a JS handler does in a later microtask. A failure is dropped unless `on_failure` is
+    given, and a cancelled task has no outcome to pass on.
+    """
+    if inspect.iscoroutine(value):
+        value = eager(value)
+    if not is_awaitable(value):
+        future: asyncio.Future[Any] = resolved(value)
+    elif isinstance(value, asyncio.Future):
+        future = value
+    else:
+        future = asyncio.ensure_future(value)
+
+    def done(finished: asyncio.Future[Any]) -> None:
+        if finished.cancelled():
+            return
+        error = finished.exception()
+        if error is None:
+            if on_success is not None:
+                on_success(finished.result())
+        elif on_failure is not None:
+            on_failure(error)
+
+    future.add_done_callback(done)
+
+
+# A `catch` of JS takes whatever is thrown, and so do the `except BaseException` of the framework.
+# Of what Python raises outside `Exception`, a plain `BaseException` is a failure like any other;
+# the ones below are not the failure of a component but a signal to the code that runs it, and pass
+# through. JS has none of them.
+SIGNALS: tuple[type[BaseException], ...] = (
+    asyncio.CancelledError,
+    GeneratorExit,
+    KeyboardInterrupt,
+    SystemExit,
+)
+
+
 # ---------------------------------------------------------------------------
 # JS value coercion
 
