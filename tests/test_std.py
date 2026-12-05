@@ -65,7 +65,8 @@ class TestStandardNamespace:
             ctx.reflect.namespace("tools")
             ctx.mixin("tools:counter", {"read": "tools:read"})
 
-        plugin = await root.use(component)
+        plugin = root.use(component)
+        await plugin
         counter = Counter()
         await root.use(lambda ctx: ctx.provide("tools:counter", counter))
 

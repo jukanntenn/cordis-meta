@@ -26,7 +26,8 @@ class TestDecorator:
         await root.use(Bar)
         assert callback.call_count == 0
         assert dispose.call_count == 0
-        fiber = await root.use(Foo)
+        fiber = root.use(Foo)
+        await fiber
         assert callback.call_count == 1
         assert dispose.call_count == 0
         await fiber.dispose()

@@ -9,7 +9,7 @@ import pytest
 import cordis
 from cordis import Context, FiberState
 
-from .utils import mock
+from .utils import capture_logs, mock
 
 SET_WITHOUT_PROVIDE = 'cannot set property "bar" without provide'
 
@@ -73,8 +73,7 @@ class TestReflect:
         await root.use(lambda ctx: checks(ctx))
 
     async def test_service_injection(self, root: Context):
-        warn = mock()
-        root.logger.warn = warn
+        logs = capture_logs(root)
         root.mixin("foo", ["bar"])
         root.provide("foo")
         root.set("foo", {"bar": 1})
@@ -86,18 +85,19 @@ class TestReflect:
         # baz is a property
         assert root.extend({"baz": 1}).get("baz") is None
 
+        inner_fibers: list = []
+
         def component(ctx: Context) -> None:
-            warn.reset_mock()
-            assert warn.call_count == 0
-
             def inner(ctx: Context) -> None:
+                logs.warn.clear()
                 assert ctx.baz == 2
-                assert warn.call_count == 0
+                assert len(logs.warn) == 0
 
-            ctx.extend({"baz": 2}).use(inner)
+            inner_fibers.append(ctx.extend({"baz": 2}).use(inner))
 
+        # awaited, unlike upstream, so that a failed assertion of the inner component fails the test
         await root.inject(["foo"], component)
-        assert warn.call_count == 0
+        await inner_fibers[0]
 
     async def test_access_error(self, root: Context):
         root.provide("foo")
@@ -115,7 +115,8 @@ class TestReflect:
                 # JS: the second line of the stack is the caller of the access
                 assert caller_of(error) == name, traceback.format_exception(error)
 
-        fiber = await root.inject(["foo"], component)
+        fiber = root.inject(["foo"], component)
+        await fiber
         await fiber.dispose()
 
         def get_foo():
@@ -129,7 +130,8 @@ class TestReflect:
     async def test_service_inject_leak(self, root: Context):
         root.provide("foo")
         root.set("foo", {"bar": 1})
-        fiber = await root.inject(["foo"], lambda ctx: None)
+        fiber = root.inject(["foo"], lambda ctx: None)
+        await fiber
         assert fiber.ctx.foo is not None
         await fiber.dispose()
         with pytest.raises(

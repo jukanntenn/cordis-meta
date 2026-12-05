@@ -8,17 +8,19 @@ from collections.abc import (
     AsyncIterable,
     Awaitable,
     Callable,
+    Generator,
     Iterable,
     Iterator,
     Mapping,
     Sequence,
 )
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Generic, NotRequired, TypedDict, cast
 
-from typing_extensions import TypeIs
+from typing_extensions import TypeIs, TypeVar, deprecated
 
 from .utils import (
+    SIGNALS,
     DisposableList,
     call,
     completed,
@@ -28,7 +30,11 @@ from .utils import (
     is_awaitable,
     is_constructor,
     is_object,
+    mark_handled,
     member,
+    on_settled,
+    reject,
+    rejected,
     resolve,
     resolved,
     settle,
@@ -215,6 +221,25 @@ class FiberState(enum.Enum):
     FAILED = 3
     DISPOSED = 4
     UNLOADING = 5
+    UPDATING = 6
+
+
+@dataclass
+class Update:
+    """JS: ``Update``: a config submitted to ``Fiber.update()``, with the promise its caller
+    awaits."""
+
+    promise: asyncio.Future[None]
+    config: Any
+    commit: Callable[..., Any] | None
+
+
+def _create_update(config: Any, commit: Callable[..., Any] | None) -> Update:
+    update = Update(asyncio.get_running_loop().create_future(), config, commit)
+    # a caller that drops the result cannot turn it into an unhandled rejection,
+    # while `await update()` still observes it
+    mark_handled(update.promise)
+    return update
 
 
 class CordisError(Exception):
@@ -224,6 +249,7 @@ class CordisError(Exception):
 
     class Code(enum.Enum):
         INACTIVE_EFFECT = "cannot create effect on inactive context"
+        UPDATE_SUPERSEDED = "update superseded before it was applied"
 
 
 INACTIVE = "__INACTIVE__"
@@ -231,14 +257,22 @@ INACTIVE = "__INACTIVE__"
 
 @dataclass
 class FiberOptions:
-    """JS: ``Fiber.Options``; the callbacks receive the fiber as their `this`."""
+    """JS: ``Fiber.Options``; the callbacks receive the fiber as their first argument.
+
+    `commit` and `dispose` are typed to return nothing in JS as well, and may all the same return
+    a promise: a failure of either is only logged, whether it comes at once or later.
+    """
 
     config: Callable[[Fiber, Any, Callable[[Any], Any]], Any] | None = None
-    commit: Callable[[Fiber, Any], None] | None = None
-    dispose: Callable[[Fiber], None] | None = None
+    commit: Callable[..., Any] | None = None
+    dispose: Callable[..., Any] | None = None
 
 
-class Fiber:
+# JS: `Fiber<T = unknown>`; covariant, as the fiber only ever hands out an instance of `T`
+T = TypeVar("T", default=object, covariant=True)
+
+
+class Fiber(Generic[T]):
     def __init__(
         self,
         parent: Context,
@@ -256,7 +290,7 @@ class Fiber:
         self.uid: int | None
         self.ctx: Context
         self.state = FiberState.PENDING
-        self.dispose: AsyncDisposable[None] | Callable[[], asyncio.Future[None]]
+        self.dispose: AsyncDisposable[None] | Callable[[], Awaitable[None]]
         self.committed: dict[str, Impl] | None = None
         self.provisions: set[Impl] = set()
         self.inertia: asyncio.Future[None] | None = None
@@ -264,12 +298,14 @@ class Fiber:
         self._disposables: DisposableList[Disposable] = DisposableList()
         # Same as `self.ctx`, but with a more specific type.
         self.context: Context
-        self._error: BaseException | None = None
+        self._failure: BaseException | None = None
+        self._instance: T | None = None
         self._revision = 0
         self._runner: EffectRunner[Any]
         self._store: dict[str, Impl] = {}
         self._release: asyncio.Future[None] | None = None
         self._remove: Callable[[], bool] | None = None
+        self._pending_updates: list[Update] = []
 
         self.parent = parent
         self.config = config
@@ -282,11 +318,13 @@ class Fiber:
 
             def execute() -> Any:
                 callback = cast("Runtime", self.runtime).callback
-                config_ = self._resolve(self.config)
+                applied = self._resolve_update()
+                config_ = applied[1] if applied is not None else self._resolve(self.config)
+                self._instance = None
                 if is_constructor(callback):
                     from .registry import init_hooks
 
-                    instance = call(callback, self.ctx, config_)
+                    instance = self._instance = call(callback, self.ctx, config_)
                     for hook in init_hooks(instance):
                         hook()
                     init = getattr(instance, "init", None)
@@ -304,24 +342,29 @@ class Fiber:
                 self._remove = runtime.fibers.push(self)
                 try:
                     self._refresh()
-                except Exception as error:
+                except BaseException as error:
+                    if isinstance(error, SIGNALS):
+                        raise
                     self.ctx.logger.error(error)
-                    self._error = error
+                    self._failure = error
                 return dispose_use
 
             async def dispose_use() -> None:
                 self.uid = None
+                self._failure = None
+                # a later update is rejected by `update()`, so the stack stays empty
+                for update in self._pending_updates:
+                    reject(update.promise, CordisError(CordisError.Code.UPDATE_SUPERSEDED))
+                self._pending_updates.clear()
                 self.context.emit("internal/plugin", self)
-                if self.options.dispose is not None:
-                    call(self.options.dispose, self)
                 cast("Callable[[], bool]", self._remove)()
                 runtime_ = self.runtime
                 if runtime_ is not None and not runtime_.fibers.length:
                     self.ctx.registry._unregister(runtime_)
                 self._set_epoch(INACTIVE)
-                # `inertia` never rejects: `_reload` and `_unload` both log their
-                # own work errors. A rejection here would mean the logger itself
-                # failed, so let it propagate.
+                self._callback(self.options.dispose)
+                # `_reload`, `_update_active` and `_unload` log their own work errors instead
+                # of rejecting `inertia`.
                 while self.inertia is not None:
                     await settle(self.inertia)
                 # `_set_epoch()` above returns early for a fiber that was not ACTIVE,
@@ -336,10 +379,16 @@ class Fiber:
             self.state = FiberState.ACTIVE
             self.committed = {}
             self._runner = EffectRunner(epoch="0", execute=lambda: None, collect=collect)
-            self.dispose = lambda: self.restart()
 
-    def __await__(self) -> Any:
-        return self.await_().__await__()
+            def dispose_root() -> asyncio.Future[None]:
+                # a promise, unlike a coroutine, can be awaited more than once
+                self.restart()
+                return cast("asyncio.Future[None]", eager(self._await()))
+
+            self.dispose = dispose_root
+
+    def __await__(self) -> Generator[Any, Any, T | None]:
+        return eager(self._await()).__await__()
 
     def __repr__(self) -> str:
         return f"<Fiber {self.name} {self.state.name}>"
@@ -374,6 +423,49 @@ class Fiber:
         if self.options.config is not None:
             return call(self.options.config, self, config, resolve_)
         return resolve_(config)
+
+    def _resolve_update(self) -> tuple[Update, Any] | None:
+        """Resolve the pending updates from the latest one.
+
+        The first update that resolves is applied and supersedes the earlier ones; an update that
+        fails to resolve is rejected. The result is that of applying the pending updates one by one
+        in the order they were submitted.
+
+        :return: the applied update with the config it resolved to, if any (JS: ``{ config }``)
+        """
+        while self._pending_updates:
+            update = self._pending_updates.pop()
+            try:
+                config = self._resolve(update.config)
+            except BaseException as error:
+                if isinstance(error, SIGNALS):
+                    raise
+                reject(update.promise, error)
+                continue
+            self._apply_update(update)
+            for earlier in self._pending_updates:
+                reject(earlier.promise, CordisError(CordisError.Code.UPDATE_SUPERSEDED))
+            self._pending_updates.clear()
+            return update, config
+        return None
+
+    def _apply_update(self, update: Update) -> None:
+        """Apply a resolved update: store its config, commit it and fulfill it. A failed commit is
+        only logged, since this runs inside a state transition."""
+        self.config = update.config
+        self._callback(update.commit, update.config)
+        resolve(update.promise)
+
+    def _callback(self, callback: Callable[..., Any] | None, *args: Any) -> None:
+        """Call a callback of the options whose failure is only logged."""
+        try:
+            result = call(callback, self, *args) if callback is not None else None
+            if is_object(result):
+                on_settled(result, on_failure=lambda error: self.ctx.logger.error(error))
+        except BaseException as error:
+            if isinstance(error, SIGNALS):
+                raise
+            self.ctx.logger.error(error)
 
     def _execute(self, runner: EffectRunner[Any]) -> asyncio.Future[None] | None:
         old_epoch = runner.epoch
@@ -459,18 +551,20 @@ class Fiber:
                 if not finished.cancelled() and finished.exception() is not None:
                     self.ctx.logger.error(finished.exception())
 
-            def on_settled(finished: asyncio.Future[Any]) -> None:
+            def on_task_settled(finished: asyncio.Future[Any]) -> None:
                 if finished.cancelled() or finished.exception() is None:
                     return
                 try:
                     result = dispose_all()
-                except Exception as error:
+                except BaseException as error:
+                    if isinstance(error, SIGNALS):
+                        raise
                     self.ctx.logger.error(error)
                     return
                 if result is not None:
                     result.add_done_callback(report)
 
-            task.add_done_callback(on_settled)
+            task.add_done_callback(on_task_settled)
 
         def call() -> asyncio.Future[None] | None:
             if not runner.epoch:
@@ -503,10 +597,15 @@ class Fiber:
             if meta is not None
         ]
 
+    @staticmethod
+    def _is_available(state: FiberState) -> bool:
+        """Whether a fiber in the given state provides its services."""
+        return state == FiberState.ACTIVE or state == FiberState.UPDATING
+
     def _get_state(self) -> FiberState:
         if self.uid is None:
             return FiberState.DISPOSED
-        if self._error is not None:
+        if self._failure is not None:
             return FiberState.FAILED
         if self._runner.epoch != INACTIVE:
             return FiberState.ACTIVE
@@ -519,10 +618,16 @@ class Fiber:
         if old_state == self.state:
             return
         # FIXME internal/fiber-info
-        self.context.emit("internal/status", self, old_state)
+        # a listener cannot interrupt the transition that published the state
+        try:
+            self.context.emit("internal/status", self, old_state)
+        except BaseException as error:
+            if isinstance(error, SIGNALS):
+                raise
+            self.ctx.logger.error(error)
 
-        # only notify changes between ACTIVE and NON-ACTIVE states
-        if old_state != FiberState.ACTIVE and self.state != FiberState.ACTIVE:
+        # only notify changes of availability
+        if Fiber._is_available(old_state) == Fiber._is_available(self.state):
             return
         for impl in self.provisions:
             if self.ctx.reflect.store.get(impl.isolate) is not impl:
@@ -538,7 +643,9 @@ class Fiber:
             if impl.check is not None and not call(impl.check, get_traceable(self.ctx, impl.value)):
                 self._store.pop(name, None)
                 return
-        except Exception as error:
+        except BaseException as error:
+            if isinstance(error, SIGNALS):
+                raise
             impl.ctx.logger.error(error)
             self._store.pop(name, None)
             return
@@ -554,7 +661,7 @@ class Fiber:
         self._store = {}
         for name in self.inject:
             self._check_impl(name)
-        self._error = None
+        self._failure = None
         self._revision += 1
         self._refresh()
 
@@ -574,8 +681,8 @@ class Fiber:
         old_epoch = self._runner.epoch
         if epoch == old_epoch:
             return
-        # a failed fiber only recovers through update(), which clears _error
-        if self._error is not None:
+        # a failed fiber only recovers through update() or _replace(), which clear the failure
+        if self._failure is not None:
             return
         self._runner.epoch = epoch
         if self.inertia is not None:
@@ -601,31 +708,99 @@ class Fiber:
             await asyncio.sleep(0)
             if self._runner.epoch == old_epoch:
                 await settle(self._execute(self._runner))
-        except Exception as reason:
-            # impl guarantees that the error is non-null (?)
+        except BaseException as reason:
+            if isinstance(reason, SIGNALS):
+                raise
             self.ctx.logger.error(reason)
             # A superseded load still needs cleanup, but cannot fail the new target.
             if self._runner.epoch == old_epoch:
-                self._error = reason
+                self._failure = reason
                 self._runner.epoch = INACTIVE
+        self._continue(old_epoch)
 
-        def update() -> FiberState | None:
-            if self._runner.epoch == old_epoch:
-                self.inertia = None
-                return None
-            self.inertia = eager(self._unload())
-            return FiberState.UNLOADING
+    def _continue(self, epoch: str) -> None:
+        """Called when a load or an update of the execution of `epoch` ends.
 
-        self._update_state(update)
+        The execution is unloaded if it is no longer the target, and otherwise takes the pending
+        updates, if any.
+        """
+        if self._runner.epoch != epoch:
+
+            def unload() -> FiberState:
+                self.inertia = eager(self._unload())
+                return FiberState.UNLOADING
+
+            self._update_state(unload)
+            return
+
+        if self._pending_updates:
+            self._update_active()
+            return
+
+        def settled() -> None:
+            self.inertia = None
+
+        self._update_state(settled)
+
+    def _update_active(self) -> None:
+        """Update the loaded execution with the pending updates.
+
+        An update is resolved before the fiber enters UPDATING; if none resolves, the state is
+        left as it is.
+        """
+        epoch = self._runner.epoch
+        phase: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        # set before resolving, so that a reentrant call is kept pending
+        self.inertia = phase
+        applied = self._resolve_update()
+        if applied is None:
+            self._continue(epoch)
+            resolve(phase)
+            return
+        config = applied[1]
+        self._update_state(lambda: FiberState.UPDATING)
+        try:
+            # the default tail restarts the execution, which is then unloaded after the chain
+            task: Any = ensure_task(
+                self.context.waterfall(self, "internal/update", config, self._bump)
+            )
+        except BaseException as error:
+            if isinstance(error, SIGNALS):
+                raise
+            task = rejected(error)
+
+        def settled(reason: BaseException | None) -> None:
+            try:
+                if reason is None:
+                    self._continue(epoch)
+                else:
+                    self.ctx.logger.error(reason)
+                    # a failure after the execution is superseded cannot fail the new target
+                    if self._runner.epoch == epoch:
+                        self._failure = reason
+                        self._runner.epoch = INACTIVE
+                    self._continue(epoch)
+            except BaseException as error:
+                if isinstance(error, SIGNALS):
+                    raise
+                # keep `inertia` from rejecting
+                self.ctx.logger.error(error)
+            finally:
+                resolve(phase)
+
+        on_settled(task, on_success=lambda _: settled(None), on_failure=settled)
 
     async def _dispose_fiber(self, dispose: Disposable) -> None:
         try:
             await asyncio.sleep(0)
             await settle(invoke(dispose))
-        except Exception as reason:
+        except BaseException as reason:
+            if isinstance(reason, SIGNALS):
+                raise
             self.ctx.logger.error(reason)
 
     async def _unload(self) -> None:
+        self._instance = None
         # Dependents are notified when this fiber leaves ACTIVE, but may still
         # access its services during their own teardown, so the effects of this
         # fiber are only disposed after every dependent has unloaded.
@@ -655,67 +830,120 @@ class Fiber:
             resolve(impl.release)
             resolve(impl.ctx.fiber._release)
         self.committed = None
+        if self._runner.epoch != INACTIVE:
 
-        def update() -> FiberState | None:
-            if self._runner.epoch == INACTIVE:
-                self.inertia = None
-                return None
-            self.inertia = eager(self._reload())
-            return FiberState.LOADING
+            def reload() -> FiberState:
+                # the pending updates are taken by the next load
+                self.inertia = eager(self._reload())
+                return FiberState.LOADING
 
-        self._update_state(update)
+            self._update_state(reload)
+            return
+        # settle on the stable state first, then update the inactive execution
 
-    async def _await(self) -> Fiber:
+        def settled() -> None:
+            self.inertia = None
+
+        self._update_state(settled)
+        if self._pending_updates:
+            self._update_inactive()
+
+    async def _await(self) -> T | None:
         while self.inertia is not None:
             await settle(self.inertia)
-        if self._error is not None:
-            raise self._error
-        return self
+        if self._failure is not None:
+            raise self._failure
+        if self.state == FiberState.ACTIVE:
+            return self._instance
+        return None
 
-    def await_(self) -> asyncio.Future[Fiber]:
+    @deprecated("Use `await fiber` or `fiber.then()` instead.")
+    def await_(self) -> Awaitable[T | None]:
         """JS: ``async await()``."""
         return eager(self._await())
 
-    async def _restart(self) -> None:
+    def then[R](
+        self,
+        on_fulfilled: Callable[[T | None], R | Awaitable[R]] | None = None,
+        on_rejected: Callable[[Any], R | Awaitable[R]] | None = None,
+    ) -> asyncio.Future[R]:
+        """Wait until the fiber is in a *settled* state, i.e. ACTIVE, PENDING, FAILED or DISPOSED
+        (JS: ``then()``). What is waited for is
+
+        - the failure, raised, if the fiber is FAILED;
+        - the instance of the current execution, if the fiber is ACTIVE and its component is a
+          class;
+        - `None` otherwise.
+
+        A handler gets that outcome in its place: `on_fulfilled` the value, `on_rejected` the
+        failure, and what a handler returns is what the future resolves with.
+        """
+
+        async def run() -> R:
+            try:
+                value = await settle(eager(self._await()))
+            except BaseException as reason:
+                if isinstance(reason, SIGNALS):
+                    raise
+                if on_rejected is None:
+                    raise
+                return await settle(call(on_rejected, reason))
+            if on_fulfilled is None:
+                return cast("R", value)
+            return await settle(call(on_fulfilled, value))
+
+        return eager(run())
+
+    def _bump(self) -> None:
+        self._revision += 1
+        self._refresh()
+
+    def restart(self) -> None:
         fiber = self.ctx.fiber
         fiber.assert_active()
-        fiber._revision += 1
-        fiber._refresh()
-        await settle(fiber.await_())
+        fiber._bump()
 
-    def restart(self) -> asyncio.Future[None]:
-        """JS: ``async restart()``."""
-        return eager(self._restart())
+    def _update_inactive(self) -> None:
+        """Update an execution that is not loaded and has no work in flight with the pending
+        updates.
 
-    def update(self, config: Any, no_save: bool = False) -> asyncio.Future[Any]:
+        A fiber that failed is loaded again once an update is applied.
+        """
+        # set while resolving, so that a reentrant call is kept pending and a
+        # change of the target does not start a load before the update is applied
+        self.inertia = resolved(None)
+        if self._resolve_update() is not None and self._failure is not None:
+            self._failure = None
+            self._bump()
+        target = self._runner.epoch != INACTIVE
+
+        def update() -> FiberState | None:
+            self.inertia = eager(self._reload()) if target else None
+            if target:
+                return FiberState.LOADING
+            return None
+
+        self._update_state(update)
+        if target:
+            return
+        if self._pending_updates:
+            self._update_inactive()
+
+    def update(self, config: Any, no_commit: bool = False) -> asyncio.Future[None]:
         fiber = self.ctx.fiber
-        fiber.assert_active()
-        loaded = fiber._runner.epoch != INACTIVE
-        resolved_ = fiber._resolve(config) if loaded else None
-        if not no_save and fiber.options.commit is not None:
-            call(fiber.options.commit, fiber, config)
-        fiber.config = config
-        fiber._error = None
-
-        def restart() -> asyncio.Future[None]:
-            return fiber.restart()
-
-        result = (
-            fiber.context.waterfall(fiber, "internal/update", resolved_, restart)
-            if loaded
-            else restart()
-        )
-        # a listener may veto the restart, in which case there is nothing to await
-        task = ensure_task(result)
-        if not is_awaitable(task):
-            return resolved(task)
-        # the failure is already reported by the fiber, so mark it handled here:
-        # a caller that drops the result cannot turn it into an unhandled
-        # rejection, while `await update()` still observes it
-        task.add_done_callback(
-            lambda finished: None if finished.cancelled() else finished.exception()
-        )
-        return task
+        update = _create_update(config, None if no_commit else fiber.options.commit)
+        if fiber.uid is None:
+            reject(update.promise, CordisError(CordisError.Code.INACTIVE_EFFECT))
+            return update.promise
+        # kept pending during a phase, and taken when the phase ends
+        fiber._pending_updates.append(update)
+        if fiber.inertia is not None:
+            return update.promise
+        if fiber.state == FiberState.ACTIVE:
+            fiber._update_active()
+        else:
+            fiber._update_inactive()
+        return update.promise
 
 
 async def consume_async(
