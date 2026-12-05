@@ -23,7 +23,8 @@ class TestEffects:
         def component(ctx):
             ctx.effect(lambda: dispose, "test")
 
-        fiber = await root.use(component)
+        fiber = root.use(component)
+        await fiber
         assert fiber.get_effects() == [EffectMeta(label="test", children=[])]
         assert dispose.call_count == 0
         await fiber.dispose()

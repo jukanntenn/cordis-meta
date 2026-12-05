@@ -189,7 +189,8 @@ class TestIsolation:
 
             return dispose
 
-        fiber = await root.inject(["foo"], component)
+        fiber = root.inject(["foo"], component)
+        await fiber
         await fiber.dispose()
         assert [message for message in root.logger.buffer if message.type == "error"] == []
         await root.fiber.dispose()

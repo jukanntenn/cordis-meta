@@ -9,7 +9,7 @@ import gc
 import inspect
 from typing import Any, NamedTuple
 
-from cordis import Context, Exporter, LoggerLevel, Message, Tracker
+from cordis import Context, Exporter, Fiber, LoggerLevel, Message, Tracker
 
 event = "custom-event"
 
@@ -62,6 +62,18 @@ async def race(*awaitables: Any) -> Any:
     finally:
         for task in tasks:
             task.cancel()
+
+
+async def promise_all(*values: Any) -> list[Any]:
+    """`Promise.all([...])`.
+
+    `Promise.all` attaches to every value at once, and waiting for a fiber amounts to what its
+    `inertia` is at that moment: a fiber that only begins to work afterwards is not waited for.
+    The waiting has to start at the call for that, not a turn of the loop later as it does with
+    `asyncio.gather()`.
+    """
+    promises = [value.then() if isinstance(value, Fiber) else value for value in values]
+    return await asyncio.gather(*promises)
 
 
 class SymbolType(enum.Enum):

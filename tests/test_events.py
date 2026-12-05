@@ -301,7 +301,7 @@ class TestEvents:
         # a rejecting listener must not short-circuit the others
         settled = False
 
-        async def rejecting(this):
+        async def rejecting() -> None:
             nonlocal settled
             await asyncio.sleep(0)
             settled = True
@@ -313,7 +313,7 @@ class TestEvents:
         dispose = root.on(event, rejecting)
         callback.mock_implementation(failing)
         with pytest.raises(ExceptionGroup) as info:
-            await root.parallel(Session(True), event)
+            await root.parallel(event)
         error = info.value
         assert error.args[0] == 'one or more listeners of event "custom-event" failed'
         assert sorted(str(reason) for reason in error.exceptions) == ["async", "test"]

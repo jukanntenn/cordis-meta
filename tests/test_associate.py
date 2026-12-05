@@ -17,7 +17,8 @@ class TestAssociation:
                 super().__init__(ctx, "foo:bar")
 
         await root.use(Foo)
-        fiber = await root.use(FooBar)
+        fiber = root.use(FooBar)
+        await fiber
         assert isinstance(root.foo, Foo)
         assert isinstance(root.foo.bar, FooBar)
         assert root.foo.qux == 1

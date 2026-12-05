@@ -13,8 +13,16 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from .fiber import Disposable, Fiber, FiberState
-from .utils import Tracker, _reflect_get, _reflect_set, get_traceable, is_nullable, settle
+from .fiber import Disposable, Fiber
+from .utils import (
+    SIGNALS,
+    Tracker,
+    _reflect_get,
+    _reflect_set,
+    get_traceable,
+    is_nullable,
+    settle,
+)
 
 if TYPE_CHECKING:
     from .context import Context
@@ -201,7 +209,7 @@ class ReflectService:
         impl = self.store.get(key) if key is not None else None
         if impl is None:
             return None
-        if strict and impl.ctx.fiber.state != FiberState.ACTIVE:
+        if strict and not Fiber._is_available(impl.ctx.fiber.state):
             return None
         return impl
 
@@ -247,7 +255,7 @@ class ReflectService:
                 )
             self.store[key] = impl
             self.ctx.fiber.provisions.add(impl)
-            if self.ctx.fiber.state == FiberState.ACTIVE:
+            if Fiber._is_available(self.ctx.fiber.state):
                 self.notify([name])
 
             async def withdraw() -> None:
@@ -301,9 +309,14 @@ class ReflectService:
 
             self_ = self.ctx._child(self.ctx, {"_filter": predicate})
             impl = self._get_impl(name, False)
-            self.ctx.events.emit(
-                self_, "internal/service", name, impl.value if impl is not None else None
-            )
+            try:
+                self.ctx.events.emit(
+                    self_, "internal/service", name, impl.value if impl is not None else None
+                )
+            except BaseException as error:
+                if isinstance(error, SIGNALS):
+                    raise
+                self.ctx.logger.error(error)
 
     def accessor(self, name: str, options: Property.Accessor) -> Disposable[None]:
         def effect() -> Callable[[], Any]:
