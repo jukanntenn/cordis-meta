@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
 from .fiber import AsyncDisposable
 from .service import resolve_intercept
-from .utils import Tracker, hyphenate, is_object, member, to_number, to_string
+from .utils import SIGNALS, Tracker, hyphenate, is_object, member, on_settled, to_number, to_string
 
 if TYPE_CHECKING:
     from .context import Context
@@ -63,11 +63,15 @@ class Message:
     fiber: weakref.ReferenceType[Fiber] | None = None
 
 
-@dataclass
+@dataclass(eq=False)
 class Exporter:
-    """A log sink with its preferences (JS: ``Exporter``)."""
+    """A log sink with its preferences (JS: ``Exporter``).
 
-    export: Callable[[Message], None]
+    An object in JS, which is equal to itself only; that also lets the logger keep a state per
+    exporter object.
+    """
+
+    export: Callable[[Message], Any]
     colors: int | None = None
     max_length: int | None = None
     levels: dict[str, int] | None = None
@@ -88,18 +92,26 @@ class LoggerOptions:
     level: int | None = None
 
 
-def _stringify_object(pairs: Iterable[tuple[Any, Any]]) -> str:
+def _stringify_object(pairs: Iterable[tuple[Any, Any]], ancestors: list[Any], holder: Any) -> str:
     """JS: a JSON object; the members whose value is ``undefined`` are left out."""
     members = []
     for key, item in pairs:
-        text = _stringify(item)
+        text = _stringify(item, ancestors, holder)
         if text is not None:
             members.append(f"{_stringify(str(key))}:{text}")
     return "{" + ",".join(members) + "}"
 
 
-def _stringify(value: Any) -> str | None:
-    """JS: ``JSON.stringify(value)``, or ``None`` where it yields ``undefined``."""
+def _stringify(value: Any, ancestors: list[Any] | None = None, holder: Any = None) -> str | None:
+    """JS: ``JSON.stringify(value)`` with the replacer of upstream, or ``None`` where it yields
+    ``undefined``.
+
+    Circular references are serialized rather than rejected: a value that is already on the path
+    being serialized becomes ``"[Circular]"``, while one that is merely shared is serialized again.
+    `holder` is the object that holds `value` (JS: the `this` of the replacer).
+    """
+    if ancestors is None:
+        ancestors = []
     if value is None:
         return "null"
     if isinstance(value, bool):
@@ -109,16 +121,40 @@ def _stringify(value: Any) -> str | None:
         return "null" if math.isnan(number) or math.isinf(number) else to_string(number)
     if isinstance(value, str):
         return json.dumps(value)
-    if isinstance(value, (list, tuple)):
-        return "[" + ",".join(_stringify(item) or "null" for item in value) + "]"
     if callable(value):
         return None
+    # the ancestors after the holder are no longer on the path
+    while ancestors and ancestors[-1] is not holder:
+        ancestors.pop()
+    if any(ancestor is value for ancestor in ancestors):
+        return '"[Circular]"'
+    ancestors.append(value)
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(_stringify(item, ancestors, value) or "null" for item in value) + "]"
     if isinstance(value, dict):
-        return _stringify_object(value.items())
+        return _stringify_object(value.items(), ancestors, value)
     namespace = getattr(value, "__dict__", None)
     if namespace is None:
         return "{}"
-    return _stringify_object(namespace.items())
+    return _stringify_object(namespace.items(), ancestors, value)
+
+
+def _safe_format(value: Any, format: Callable[[], Any], reveal: bool) -> str:
+    """Format a value without throwing. A failed formatter falls back to the text of the value
+    only if `reveal` is set, since a formatter provided by an exporter may exist to hide the
+    value."""
+    try:
+        return to_string(format())
+    except BaseException as error:
+        if isinstance(error, SIGNALS):
+            raise
+    if reveal:
+        try:
+            return to_string(value)
+        except BaseException as error:
+            if isinstance(error, SIGNALS):
+                raise
+    return "[unformattable]"
 
 
 def _trunc(value: Any, exporter: Exporter, message: Message) -> str:
@@ -156,11 +192,48 @@ default_formatters: dict[str, Formatter] = {
 _MESSAGE_FIELDS = frozenset(item.name for item in fields(Message))
 
 
-def aggregate_errors(error: BaseException) -> list[BaseException] | None:
-    """The members of an aggregate error (JS: ``error.errors`` of an `AggregateError`), or ``None``
-    if `error` aggregates nothing. Python's aggregate is the `ExceptionGroup`."""
-    errors = getattr(error, "exceptions", None)
-    return errors if isinstance(errors, (list, tuple)) else None
+def expand_error(
+    value: Any,
+    visited: set[BaseException] | None = None,
+    result: list[Any] | None = None,
+) -> list[Any]:
+    """The values to log in place of `value` (JS: ``expandError``).
+
+    An error with a cause is logged after its cause, an aggregate after its members, and each
+    error once, which also ends a cyclic chain. A value that cannot be inspected is logged as it is.
+    """
+    visited = visited if visited is not None else set()
+    result = result if result is not None else []
+    cause: Any = None
+    errors: list[Any] | None = None
+    try:
+        if not isinstance(value, BaseException):
+            result.append(value)
+            return result
+        # each error is logged once, which also terminates a cyclic chain
+        if value in visited:
+            return result
+        visited.add(value)
+        cause = value.__cause__
+        if not cause:
+            members = getattr(value, "exceptions", None)
+            # copy the members, so that a failed iteration does not leave a partial result
+            if isinstance(members, (list, tuple)) and len(members):
+                errors = list(members)
+    except BaseException as error:
+        if isinstance(error, SIGNALS):
+            raise
+        result.append(value)
+        return result
+    if cause:
+        expand_error(cause, visited, result)
+        result.append(value)
+    elif errors:
+        for error in errors:
+            expand_error(error, visited, result)
+    else:
+        result.append(value)
+    return result
 
 
 class Logger:
@@ -198,21 +271,28 @@ class Logger:
             if match.group(0) == "%%":
                 return "%"
             char = match.group(1)
-            formatter = (member(exporter, "formatters") or {}).get(char) or default_formatters.get(
-                char
-            )
-            if formatter is not None:
+            custom = (member(exporter, "formatters") or {}).get(char)
+            formatter = custom if custom is not None else default_formatters.get(char)
+            if callable(formatter):
                 value = args.pop(0) if args else None
-                return to_string(formatter(value, exporter, message))
+                return _safe_format(
+                    value, lambda: formatter(value, exporter, message), custom is None
+                )
             return match.group(0)
 
         format = re.sub(r"%([a-zA-Z%])", replace, format)
 
-        o_formatter = (member(exporter, "formatters") or {}).get("o") or default_formatters["o"]
+        custom_o = (member(exporter, "formatters") or {}).get("o")
+        o_formatter = custom_o if custom_o is not None else default_formatters["o"]
         for arg in args:
+            # JS: `typeof arg === 'object' && arg`
             if is_object(arg):
-                arg = o_formatter(arg, exporter, message)
-            format += " " + to_string(arg)
+                arg = _safe_format(
+                    arg, lambda arg=arg: o_formatter(arg, exporter, message), custom_o is None
+                )
+            else:
+                arg = _safe_format(arg, lambda arg=arg: arg, True)
+            format += " " + arg
 
         max_length = member(exporter, "max_length", None)
         max_length = 10240 if max_length is None else max_length
@@ -233,20 +313,59 @@ class Logger:
 
     def _method(self, type: LoggerType, level: int) -> LoggerMethod:
         def method(*args: Any) -> None:
-            if len(args) == 1 and isinstance(args[0], BaseException):
-                if args[0].__cause__ is not None:
-                    getattr(self, type)(args[0].__cause__)
-                elif errors := aggregate_errors(args[0]):
-                    # An aggregate with no members has nothing to flatten; it is logged
-                    # as itself, like any other error.
-                    for error in errors:
-                        getattr(self, type)(error)
-                    return
+            # `expand_error()` decides whether a single object is an error, since the check itself
+            # may throw
+            if len(args) == 1 and is_object(args[0]):
+                for value in expand_error(args[0]):
+                    self._dispatch(type, level, [value], False)
+            else:
+                self._dispatch(type, level, list(args), False)
 
-            self.service._sn_message += 1
-            sn = self.service._sn_message
-            ts = int(time.time() * 1000)
-            for exporter in self.service.exporters.values():
+        return method
+
+    def _dispatch(self, type: LoggerType, level: int, args: list[Any], report: bool) -> None:
+        """Deliver a message to every exporter. A failure of one exporter does not affect the
+        others, and is reported after the message has been delivered to all exporters. A failed
+        report is dropped."""
+        service = self.service
+        states = service._states
+        service._sn_message += 1
+        sn = service._sn_message
+        ts = int(time.time() * 1000)
+
+        def state_of(exporter: Exporter) -> _State:
+            state = states.get(exporter)
+            if state is None:
+                state = _State()
+                states[exporter] = state
+            return state
+
+        def delivered(exporter: Exporter) -> None:
+            if report:
+                return
+            state = state_of(exporter)
+            state.success = max(state.success, sn)
+
+        def unreported(exporter: Exporter) -> bool:
+            """Whether a failure of `exporter` on this message is to be reported.
+
+            Consecutive failures of an exporter are reported once: a later failure is reported
+            only if the exporter has delivered an ordinary message since the reported one.
+            Messages are ordered by `sn`, not by when an asynchronous export settles, and a
+            failure that settles late is merged into the reported one.
+            """
+            if report:
+                return False
+            state = state_of(exporter)
+            success, reported = state.success, state.reported
+            if reported is not None and not reported < success < sn:
+                return False
+            state.reported = sn
+            return True
+
+        errors: list[BaseException] = []
+        for exporter in service.exporters.values():
+            try:
                 # `exporter.levels?.[name] ?? exporter.levels?.default ?? level ?? INFO`
                 target_level: int = self.level if self.level is not None else LoggerLevel.INFO
                 levels = member(exporter, "levels")
@@ -264,9 +383,31 @@ class Logger:
                         key: value for key, value in self.meta.items() if key in _MESSAGE_FIELDS
                     }
                     message = replace(message, **overrides)
-                member(exporter, "export")(message)
+                result = member(exporter, "export")(message)
+                # a non-thenable object also settles asynchronously, which is harmless since
+                # messages are ordered by `sn`
+                if is_object(result):
+                    on_settled(
+                        result,
+                        on_success=lambda _, exporter=exporter: delivered(exporter),
+                        on_failure=lambda error, exporter=exporter: (
+                            self._report(error) if unreported(exporter) else None
+                        ),
+                    )
+                else:
+                    delivered(exporter)
+            except BaseException as error:
+                if isinstance(error, SIGNALS):
+                    raise
+                if unreported(exporter):
+                    errors.append(error)
+        for error in errors:
+            self._report(error)
 
-        return method
+    def _report(self, error: BaseException) -> None:
+        logger = self.service("logger")
+        for value in expand_error(error):
+            logger._dispatch("error", LoggerLevel.ERROR, [value], True)
 
 
 c16 = [6, 2, 3, 4, 5, 1]
@@ -349,6 +490,15 @@ c256 = [
 ]
 
 
+@dataclass
+class _State:
+    """What an exporter has delivered so far (JS: a value of ``LoggerService._states``): the serial
+    numbers of the latest ordinary message it delivered and of the latest failure reported."""
+
+    success: int = 0
+    reported: int | None = None
+
+
 class LoggerService:
     def __init__(self, ctx: Context) -> None:
         self.buffer_size = 1000
@@ -356,6 +506,7 @@ class LoggerService:
         self.ctx = ctx
         self._sn_message = 0
         self._sn_exporter = 0
+        self._states: weakref.WeakKeyDictionary[Exporter, _State] = weakref.WeakKeyDictionary()
         self.exporters: dict[int, Exporter] = {}
         self.tracker = Tracker(property="ctx", no_shadow=True)
         # JS: `createCallable('logger', ...)` names the callable after the service

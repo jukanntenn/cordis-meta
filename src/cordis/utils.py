@@ -125,10 +125,17 @@ def is_constructor(func: Any) -> TypeIs[type]:
 # The Python values that are not objects in the JS sense: its primitives, and its symbols, for which
 # an `enum` member stands in.
 PRIMITIVES = (bool, int, float, complex, str, bytes, bytearray, enum.Enum)
+_PRIMITIVE_TYPES = frozenset(PRIMITIVES)
 
 
 def is_object(value: Any) -> TypeIs[object]:
-    return value is not None and not isinstance(value, PRIMITIVES)
+    """Whether `value` is an object in the JS sense (JS: ``typeof value === 'object' || typeof
+    value === 'function'``).
+
+    Like `typeof`, this does not throw: the answer comes from the type of `value`, not from
+    `isinstance()`, which reads `value.__class__` and a value may fail to give it.
+    """
+    return value is not None and not _PRIMITIVE_TYPES.intersection(type(value).__mro__)
 
 
 def is_nullable(value: Any) -> bool:
