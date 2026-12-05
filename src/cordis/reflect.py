@@ -144,7 +144,9 @@ def locate(ctx: Context, name: str) -> tuple[Fiber | None, Impl | None] | None:
         while table is not fiber.ctx._isolate:
             if table is None or name in table.maps[0]:
                 return None
-            table = table.parents
+            # JS: `Object.getPrototypeOf(table)`. An isolation made by `Context.isolate()` keeps
+            # the table it derives from as its second layer; `ChainMap.parents` would only copy it.
+            table = table.maps[1] if len(table.maps) > 1 else None
         impl = (fiber.committed or {}).get(name)
         if impl is not None or name in fiber.inject:
             return fiber, impl
