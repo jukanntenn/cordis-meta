@@ -1,10 +1,11 @@
 """Port of ``packages/core/tests/service.spec.ts``."""
 
 import asyncio
+from types import SimpleNamespace
 
-from cordis import Context, Service
+from cordis import Context, FiberState, Service
 
-from .utils import Counter, mock, sleep
+from .utils import Counter, Deferred, capture_logs, get_hook_snapshot, mock, sleep
 
 
 class Foo(Service):
@@ -78,29 +79,27 @@ class TestService:
             def increase(self):
                 return self.ctx.counter.increase()
 
-        warning = mock()
-        root.logger.warn = warning
+        logs = capture_logs(root)
         root.provide("counter")
         root.set("counter", Counter(root))
 
         await root.use(Foo)
         root.foo.increase()
         assert root.foo.value == 1
-        assert warning.call_count == 0
-
-        seen: list[int] = []
+        assert len(logs.warn) == 0
 
         def component(ctx: Context) -> None:
             root.foo.increase()
-            seen.append(ctx.foo.value)
+            assert ctx.foo.value == 2
+            assert len(logs.warn) == 0
 
-        fiber = await root.inject(["foo"], component)
-        assert seen == [2]
-        assert warning.call_count == 0
+        fiber = root.inject(["foo"], component)
+        await fiber
+
         await fiber.dispose()
         root.foo.increase()
         assert root.foo.value == 3
-        assert warning.call_count == 0
+        assert len(logs.warn) == 0
 
     async def test_traceable_effect_without_inject(self, root: Context):
         class Foo(Service):
@@ -121,14 +120,12 @@ class TestService:
         root.foo.increase()
         assert root.foo.value == 1
 
-        seen: list[int] = []
-
         def component(ctx: Context) -> None:
             root.foo.increase()
-            seen.append(ctx.foo.value)
+            assert root.foo.value == 2
 
-        fiber = await root.inject(["foo"], component)
-        assert seen == [2]
+        fiber = root.inject(["foo"], component)
+        await fiber
         await fiber.dispose()
         root.foo.increase()
         assert root.foo.value == 3
@@ -139,10 +136,9 @@ class TestService:
                 super().__init__(ctx, "test")
                 ctx.inject(["test"], lambda ctx: None)
 
-        from .utils import get_hook_snapshot
-
         before = get_hook_snapshot(root)
-        fiber = await root.use(Probe)
+        fiber = root.use(Probe)
+        await fiber
         after = get_hook_snapshot(root)
         await fiber.dispose()
         assert before == get_hook_snapshot(root)
@@ -204,10 +200,44 @@ class TestService:
         root.inject(["foo"], callback)
         await sleep()
         assert callback.call_count == 1
-        await fiber.restart()
+        fiber.restart()
+        await fiber
         assert seq == ["dependent", "foo"]
         await sleep()
         assert callback.call_count == 2
+
+    async def test_keeps_the_service_available_while_its_provider_is_updating(self, root: Context):
+        started = Deferred()
+        release = Deferred()
+
+        def apply(ctx: Context) -> None:
+            ctx.provide("foo", SimpleNamespace(value=1))
+
+            async def listener() -> None:
+                started.resolve()
+                await release.promise
+
+            ctx.on("internal/update", listener)
+
+        provider = root.use(SimpleNamespace(apply=apply))
+        await provider
+        consumer = mock(lambda ctx: None)
+        updating = provider.update({})
+        await started.promise
+        assert provider.state == FiberState.UPDATING
+
+        # a strict lookup and a new consumer both see the provider
+        assert root.get("foo") == SimpleNamespace(value=1)
+        child = root.inject(["foo"], consumer)
+        await child
+        assert consumer.call_count == 1
+
+        release.resolve()
+        await updating
+        await provider
+        assert provider.state == FiberState.ACTIVE
+        assert child.ctx.foo.value == 1
+        await root.fiber.dispose()
 
     async def test_dispose_dependents_before_isolated_provider(self, root: Context):
         label = object()

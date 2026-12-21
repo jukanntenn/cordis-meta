@@ -30,7 +30,8 @@ class TestComponent:
     async def test_apply_component_through_deprecated_ctx_plugin(self, root: Context):
         callback = mock()
         options = {"foo": "bar"}
-        fiber = await root.plugin(callback, options)
+        fiber = root.plugin(callback, options)
+        await fiber
 
         assert callback.call_count == 1
         assert callback.call_args_list[0].args[1] == options
@@ -68,7 +69,8 @@ class TestComponent:
         assert callback.call_count == 0
 
         # so that the checks are made all the same, on the context of a fiber that did load
-        loaded = await root.use(lambda ctx: None)
+        loaded = root.use(lambda ctx: None)
+        await loaded
         ctx = loaded.ctx
         await loaded.dispose()
         checks(ctx)
@@ -115,7 +117,8 @@ class TestComponent:
 
         callback = mock()
         root.on(event, callback)
-        fiber = await root.use(component)
+        fiber = root.use(component)
+        await fiber
 
         # 4 handlers by now
         assert callback.call_count == 0
@@ -148,7 +151,8 @@ class TestComponent:
             await ctx.use(inner)
 
         before = get_hook_snapshot(root)
-        fiber = await root.use(component)
+        fiber = root.use(component)
+        await fiber
         after = get_hook_snapshot(root)
         await fiber.dispose()
         assert before == get_hook_snapshot(root)
@@ -182,7 +186,8 @@ class TestComponent:
                 start()
                 return stop
 
-        fiber = await root.use(Foo)
+        fiber = root.use(Foo)
+        await fiber
         assert start.call_count == 1
         assert stop.call_count == 0
         await fiber.dispose()

@@ -5,12 +5,12 @@ from __future__ import annotations
 import inspect
 from collections.abc import Callable, ItemsView, KeysView, Mapping, Sequence, ValuesView
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast, overload
 
 from typing_extensions import deprecated
 
 from .fiber import Fiber, FiberOptions, StandardSchemaV1
-from .utils import DisposableList, Tracker, is_object, member, with_props
+from .utils import SIGNALS, DisposableList, Tracker, is_object, member, with_props
 
 if TYPE_CHECKING:
     from .context import Context
@@ -198,8 +198,9 @@ class RegistryService:
                 return cast("Callable[..., Any]", member(component, "apply"))
             if callable(component):
                 return component
-        except Exception:
-            pass
+        except BaseException as error:
+            if isinstance(error, SIGNALS):
+                raise
         return None
 
     def _forward(self, component: Component) -> tuple[Callable[..., Any], Component] | None:
@@ -279,23 +280,44 @@ class RegistryService:
         for key, runtime in list(self._internal.items()):
             callback(runtime, key)
 
-    def inject(self, inject: InjectSpec, callback: Callable[[Context, Any], Any]) -> Fiber:
+    def inject(self, inject: InjectSpec, callback: Callable[[Context, Any], Any]) -> Fiber[None]:
         return self.use(
             ObjectComponent(inject=inject, apply=callback, name=component_name(callback))
         )
 
+    # JS: `Fiber<GetComponentInstance<P>>`: the fiber of a class component resolves to an instance
+    # of it, any other fiber to nothing
+    @overload
+    @deprecated("Use `use()` instead.")
+    def plugin[I](
+        self, component: type[I], config: Any = None, options: FiberOptions | None = None
+    ) -> Fiber[I]: ...
+
+    @overload
     @deprecated("Use `use()` instead.")
     def plugin(
-        self,
-        component: Component,
-        config: Any = None,
-        options: FiberOptions | None = None,
-    ) -> Fiber:
+        self, component: Component, config: Any = None, options: FiberOptions | None = None
+    ) -> Fiber[None]: ...
+
+    @deprecated("Use `use()` instead.")
+    def plugin(
+        self, component: Component, config: Any = None, options: FiberOptions | None = None
+    ) -> Fiber[Any]:
         return self.use(component, config, options)
+
+    @overload
+    def use[I](
+        self, component: type[I], config: Any = None, options: FiberOptions | None = None
+    ) -> Fiber[I]: ...
+
+    @overload
+    def use(
+        self, component: Component, config: Any = None, options: FiberOptions | None = None
+    ) -> Fiber[None]: ...
 
     def use(
         self, component: Component, config: Any = None, options: FiberOptions | None = None
-    ) -> Fiber:
+    ) -> Fiber[Any]:
         # check if it's a valid component
         forwarded = self._forward(component)
         if forwarded is None:

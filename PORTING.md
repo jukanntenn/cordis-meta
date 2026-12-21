@@ -1,6 +1,6 @@
 # Cordis core → Python 移植纲要
 
-> 依据 [cordiverse/cordis](https://github.com/cordiverse/cordis) `main` 分支的 `packages/core`，取 `main` 的最新提交 `7e04ed8`（2026-11-28）。
+> 依据 [cordiverse/cordis](https://github.com/cordiverse/cordis) `main` 分支的 `packages/core`，取 `main` 的最新提交 `60f62e3`（2026-12-05）。
 > 本文规定移植的原则和验收标准。行为细节以源码和 `packages/core/tests` 为准，不在这里展开。
 
 ## 目标
@@ -9,7 +9,7 @@
 
 ## 范围
 
-- **做**：core 的九个源文件，约 2110 行。
+- **做**：core 的九个源文件，约 2420 行。
 - **不做**：其余包，它们都是架在 core 之上的插件；逐行翻译；与 JS 版互相调用。
 
 ## 原则
@@ -60,7 +60,7 @@
 
 ## 验收
 
-- `packages/core/tests` 的 18 个文件、215 个用例翻译成 pytest 后全部通过。
+- `packages/core/tests` 的 18 个文件、269 个用例翻译成 pytest 后全部通过；Python 侧共 265 个（fiber.spec 的两组 `thrown` 各由 7 个取值译为 5 个，见偏离记录 4）。
 - 与 JS 版行为的任何有意差异，都登记在下面的偏离记录里并写明理由。没有登记的差异按缺陷处理。
 
 ## JS → Python 对照表
@@ -76,20 +76,30 @@
 | Proxy：`NamespaceHandler`（命名空间） | — | `Namespace` | `cordis.reflect` | 已验证 | test_std.py |
 | Proxy：`ReflectService.bind`（调用时追踪） | — | `Bound` | `cordis.reflect` | 已验证 | test_events.py、test_shadow.py |
 | 原型链（`Object.create` + `getPrototypeOf` 遍历） | — | `ChainMap` 分层（`Context.extend`）与 `Overlay` | `cordis.context`、`cordis.utils` | 已验证 | test_isolate.py、test_invoke.py |
-| `Symbol.for('cordis.*')` 协议键 | — | 属性名约定：`_isolate` / `_intercept` / `_shadow` / `_root` / `_filter` / `caller` / `original`；`symbols.invoke` → `__call__`；`init` / `check` / `tracker` / `extend` / `filter` 保留原名 | `cordis.utils`（模块 docstring） | 已验证 | 全部 215 用例 |
+| `Symbol.for('cordis.*')` 协议键 | — | 属性名约定：`_isolate` / `_intercept` / `_shadow` / `_root` / `_filter` / `caller` / `original`；`symbols.invoke` → `__call__`；`init` / `check` / `tracker` / `extend` / `filter` 保留原名 | `cordis.utils`（模块 docstring） | 已验证 | 全部 265 用例 |
 | 调用 async 函数立即执行到首个挂起点 | — | `asyncio.eager_task_factory`（`eager` / `ensure_task`） | `cordis.utils` | 已验证 | test_fiber.py、test_update.py |
 | `await` 恒让出一个微任务（即使已 settle） | — | `settle()`（已完成的 Future 再 `sleep(0)`） | `cordis.utils` | 已验证 | test_fiber.py（inertia lock 系列） |
-| `Promise` / `then` / `Promise.resolve` / `Promise.allSettled` | — | `asyncio.Future` / `then` / `resolved` / `settle` / `gather(return_exceptions=True)` | `cordis.utils`、`cordis.events` | 已验证 | test_events.py、test_service_dispose.py |
+| `Promise` / `then` / `Promise.resolve` / `Promise.reject` / `Promise.allSettled` | — | `asyncio.Future` / `then` / `resolved` / `rejected`、`reject` / `gather(return_exceptions=True)` | `cordis.utils`、`cordis.events` | 已验证 | test_events.py、test_service_dispose.py、test_update.py |
+| `Promise.withResolvers<void>()` | fiber.ts:602-604 等 | `asyncio.Future` 配 `resolve()` / `reject()`（`cordis.utils`）；测试里是 `Deferred` | `cordis.utils`、`tests/utils.py` | 已验证 | test_update.py、test_fiber.py、test_service_dispose.py |
+| `PromiseLike`（`await fiber` 解析为组件实例或 `undefined`；`fiber.then()`） | fiber.ts:683-703 | `Fiber.__await__` / `Fiber.then`（`await_` 保留为 `@deprecated` 别名） | `cordis.fiber` | 已验证 | test_fiber.py::TestAwaitFiber、test_update.py |
+| `promise.catch(…)`（丢弃的失败不算 unhandled rejection） | fiber.ts:105-111 | `mark_handled` | `cordis.utils` | 已验证 | test_fiber.py（update does not leak a dropped failure） |
+| `.then(…, …).catch(…).finally(…)`（更新链的收尾） | fiber.ts:622-635 | `on_settled(task, on_success, on_failure)`，`finally` 写在回调末尾 | `cordis.utils`、`cordis.fiber` | 已验证 | test_update.py |
+| `catch (error)`（JS 什么都能抛） | — | `except BaseException`，遇 `SIGNALS`（`CancelledError` / `GeneratorExit` / `KeyboardInterrupt` / `SystemExit`）原样抛出 | `cordis.utils`、全框架 | 偏离 | 偏离记录 5 |
 | 事件循环之外得到的 `Promise.resolve(value)` | — | `completed` / `Fulfilled`（不依赖事件循环的 awaitable） | `cordis.utils` | 已实现 | `fiber.settled()` 在事件循环外的回落。JS 没有"事件循环外"的状态，上游没有也不可能有这个场景的用例；上游的同步回调用例移植后同样没有事件循环，其中调用 disposer 的 9 个（test_events.py、test_logger.py）会走到这条分支，去掉回落即失败；`Fulfilled.__await__` 仍无用例 |
-| `AggregateError` | — | `ExceptionGroup` | `cordis.events` | 已验证 | test_events.py |
+| `AggregateError` | events.ts:6-10 | `BaseExceptionGroup`（成员全是 `Exception` 时即 `ExceptionGroup`） | `cordis.events` | 已验证 | test_events.py、test_logger.py |
+| `Error.cause` / `AggregateError.errors`（`expandError`） | logger.ts:88-117 | `__cause__` / `exceptions`（`expand_error`） | `cordis.logger` | 已验证 | test_logger.py |
+| `instanceof Error` | logger.ts:93 | `isinstance(value, BaseException)` | `cordis.logger` | 已验证 | test_logger.py、test_fiber.py（thrown） |
+| `WeakMap<Exporter, …>` | logger.ts:281 | `weakref.WeakKeyDictionary` | `cordis.logger` | 已验证 | test_logger.py |
+| `process.on('unhandledRejection', …)` | — | `loop.set_exception_handler`，检查前 `gc.collect()`（拒绝的 Future 要到回收时才上报） | `tests/utils.py`（`Unhandled`） | 已验证 | test_events.py、test_logger.py |
 | `Object.create(null)`（无原型字典，防 `__proto__` 等撞名） | — | `dict`（Python 无对象原型，同名事件天然安全） | `cordis.events` 等 | 已验证 | test_events.py（prototype property names） |
 | `typeof`（错误文案） | — | `js_typeof` | `cordis.registry` | 已验证 | test_component.py |
-| `JSON.stringify`（日志 `o`/`O` 格式、effect 标签） | — | `_stringify` / `_label` | `cordis.logger`、`cordis.reflect` | 已实现 | |
+| `JSON.stringify`（日志 `o`/`O` 格式、effect 标签） | logger.ts:39-50 | `_stringify`（环引用输出 `[Circular]`，访问抛错的属性不致失败）/ `_label` | `cordis.logger`、`cordis.reflect` | 已验证 | test_logger.py |
 | `WeakRef` | — | `weakref.ref` | `cordis.logger` | 已实现 | |
 | `Symbol`（非字符串事件名） | — | 任意可哈希键；测试以 `enum` 成员代之（并按原始值处理，不当 `thisArg`） | `cordis.utils`（`is_object`）、`tests/utils.py` | 已验证 | test_events.py（symbol event names） |
 | 装饰器（TC39 class & method decorators + `addInitializer`） | — | `Inject` 作为类装饰器；方法装饰器登记 `_inject`，由 `init_hooks()` 在实例构造时展开 | `cordis.registry` | 已验证 | test_decorator.py |
 | `Service<out T = never>`（类型参数默认值） | — | `Service[T]`，`typing_extensions.TypeVar(default=Never, covariant=True)` | `cordis.service` | 已实现 | |
-| `declare module` 接口合并（`Context` 上的方法签名） | — | 方法直接定义在 `Context` / 服务类上；`thisArg` 语义改为监听器首参（模块 docstring 载明各内部事件签名） | `cordis.context`、`cordis.events` | 已验证 | test_events.py |
+| `Fiber<T = unknown>`（类组件的 fiber 解析为实例） | fiber.ts:139 | `Fiber[T]`（`T` 协变）；`use()` / `plugin()` / `inject()` 以 `@overload` 区分类组件与其它组件 | `cordis.fiber`、`cordis.registry` | 已验证 | test_fiber.py::TestAwaitFiber |
+| `declare module` 接口合并（`Context` 上的方法签名） | — | 方法直接定义在 `Context` / 服务类上；`thisArg` 语义改为监听器首参（模块 docstring 载明各内部事件签名） | `cordis.context`、`cordis.events` | 已验证 | test_events.py、test_update.py |
 | 静态成员（`static inject` / `Config` / `name` / `provide`） | — | 类属性 | 各组件类 | 已验证 | test_service.py、test_intercept.py |
 
 ### context.ts
@@ -109,116 +119,131 @@
 ### events.ts
 
 | JS | 位置 | Python | 位置 | 状态 | 依据 |
-| --- | ---- | ------ | ---- | ---- | ---- |
-| `isBailed` | events.ts:6-8 | `is_bailed` | `cordis.events` | 已验证 | test_events.py |
-| `EventOptions` | events.ts:33-36 | `EventOptions`（`global` → `global_`） | `cordis.events` | 已验证 | test_events.py |
-| `Hook` | events.ts:38-42 | `Hook`（`arity` 记录监听器可接受的参数个数） | `cordis.events` | 已验证 | test_events.py |
-| 构造器注册的三个内部钩子（`internal/listener`、`internal/update`、`internal/config`） | events.ts:47-82 | 同名注册于 `EventsService.__init__` | `cordis.events` | 已验证 | test_events.py::TestInternalUpdate、test_fiber.py |
-| `_resolve`（`thisArg` 识别、`internal/dispatch`、过滤器） | events.ts:84-94 | `_resolve` | `cordis.events` | 已验证 | test_events.py |
-| `dispatch`（deprecated） | events.ts:96-106 | `dispatch`（`@deprecated`） | `cordis.events` | 已验证 | test_events.py（deprecated dispatch） |
-| `parallel` | events.ts:108-117 | `parallel`（`ExceptionGroup` 汇总失败） | `cordis.events` | 已验证 | test_events.py |
-| `emit` | events.ts:119-124 | `emit` | `cordis.events` | 已验证 | test_events.py |
-| `serial` | events.ts:126-133 | `serial` | `cordis.events` | 已验证 | test_events.py |
-| `bail` | events.ts:135-142 | `bail` | `cordis.events` | 已验证 | test_events.py |
-| `waterfall`（`next()` 一次性防护） | events.ts:144-161 | `waterfall` | `cordis.events` | 已验证 | test_events.py |
-| `register` / `unregister` | events.ts:163-183 | `register` / `unregister`（空桶即删） | `cordis.events` | 已验证 | test_events.py |
-| `on`（`internal/listener` 可否决；监听器 bind） | events.ts:185-198 | `on` | `cordis.events` | 已验证 | test_events.py、test_intercept.py |
-| `once` | events.ts:200-206 | `once` | `cordis.events` | 已验证 | test_events.py |
-| `interface Events`（内部事件签名） | events.ts:209-221 | 事件名不变；`thisArg` → 首参；签名见 `cordis.events` 模块 docstring | `cordis.events` | 已验证 | 全部 215 用例 |
+| --- | --- | --- | --- | --- | --- |
+| `aggregate`（把各监听器的失败一并抛出） | events.ts:6-10 | `_aggregate`（`BaseExceptionGroup`） | `cordis.events` | 已验证 | test_events.py（emit / parallel） |
+| `EventOptions` | events.ts:35-38 | `EventOptions`（`global` → `global_`） | `cordis.events` | 已验证 | test_events.py |
+| `Hook` | events.ts:40-44 | `Hook`（`arity` 记录监听器可接受的参数个数） | `cordis.events` | 已验证 | test_events.py |
+| 构造器注册的三个内部钩子（`internal/listener`、`internal/update`、`internal/config`） | events.ts:49-84 | 同名注册于 `EventsService.__init__` | `cordis.events` | 已验证 | test_events.py::TestInternalUpdate、test_update.py |
+| `_resolve`（`thisArg` 识别、`internal/dispatch`、过滤器） | events.ts:86-96 | `_resolve` | `cordis.events` | 已验证 | test_events.py |
+| `dispatch`（deprecated） | events.ts:99-108 | `dispatch`（`@deprecated`） | `cordis.events` | 已验证 | test_events.py（deprecated dispatch） |
+| `parallel` | events.ts:110-117 | `parallel`（`BaseExceptionGroup` 汇总失败） | `cordis.events` | 已验证 | test_events.py |
+| `emit`（逐监听器隔离同步失败；异步失败交由注册它的 ctx 记录） | events.ts:119-134 | `emit` | `cordis.events` | 已验证 | test_events.py、test_update.py |
+| `serial`（非 nullish 返回值即短路） | events.ts:136-143 | `serial` | `cordis.events` | 已验证 | test_events.py |
+| `bail`（非 nullish 返回值即短路） | events.ts:145-152 | `bail` | `cordis.events` | 已验证 | test_events.py |
+| `waterfall`（`next()` 一次性防护） | events.ts:154-171 | `waterfall` | `cordis.events` | 已验证 | test_events.py |
+| `register` / `unregister` | events.ts:173-193 | `register` / `unregister`（空桶即删） | `cordis.events` | 已验证 | test_events.py |
+| `on`（`internal/listener` 可否决；监听器 bind） | events.ts:195-208 | `on` | `cordis.events` | 已验证 | test_events.py、test_update.py |
+| `once` | events.ts:210-216 | `once` | `cordis.events` | 已验证 | test_events.py |
+| `interface Events`（内部事件签名） | events.ts:219-231 | 事件名不变；`thisArg` → 首参；签名见 `cordis.events` 模块 docstring | `cordis.events` | 已验证 | 全部 265 用例 |
 
 ### fiber.ts
 
 | JS | 位置 | Python | 位置 | 状态 | 依据 |
-| --- | ---- | ------ | ---- | ---- | ---- |
-| `ValidationError`（`kValidationError` 标记、路径格式化） | fiber.ts:14-44 | `ValidationError`（`is_` 即 `isinstance`） | `cordis.fiber` | 已验证 | test_fiber.py::TestFiberConfigValidation |
+| --- | --- | --- | --- | --- | --- |
+| `ValidationError`（`kValidationError` 标记、路径格式化） | fiber.ts:16-44 | `ValidationError`（`is_` 即 `isinstance`） | `cordis.fiber` | 已验证 | test_fiber.py::TestFiberConfigValidation |
 | `resolveConfig` | fiber.ts:46-58 | `resolve_config`（`member()` 兼容属性/键两种拼写） | `cordis.fiber` | 已验证 | test_fiber.py、test_replace.py |
-| `Disposable` / `AsyncDisposable` / `Effect` 类型 | fiber.ts:60-77 | 同名类型别名（PEP 695） | `cordis.fiber` | 已实现 | |
+| `AsyncDisposable` / `Disposable` / `Effect` 类型 | fiber.ts:60-76 | `AsyncDisposable`（await 得到"待执行的 dispose 函数"）+ 同名类型别名（PEP 695） | `cordis.fiber` | 已验证 | test_dispose.py |
 | `EffectMeta` / `EffectRunner` | fiber.ts:78-88 | 同名 dataclass | `cordis.fiber` | 已验证 | test_dispose.py |
-| `FiberState` | fiber.ts:90-97 | `FiberState`（`enum.Enum`） | `cordis.fiber` | 已验证 | test_fiber.py |
-| `CordisError` / `Code` | fiber.ts:99-111 | `CordisError`（`Code` 内嵌 `enum`） | `cordis.fiber` | 已验证 | test_component.py（inactive context） |
-| `Fiber.Options` | fiber.ts:115-122 | `FiberOptions`（回调以 fiber 为首参；`getStack` 见"不需要"） | `cordis.fiber` | 已实现 | |
-| `Fiber` 构造器（root / plugin 两分支、`internal/plugin`、`ctx.use()` effect） | fiber.ts:124-231 | `Fiber.__init__` | `cordis.fiber` | 已验证 | test_component.py、test_fiber.py |
-| `leak` | fiber.ts:233-240 | `leak` | `cordis.fiber` | 已验证 | test_fiber.py::TestFiberLeak |
-| `name` getter（向根回溯） | fiber.ts:242-249 | `name` property | `cordis.fiber` | 已验证 | test_component.py（context inspect）、test_logger.py |
-| `assertActive` | fiber.ts:251-254 | `assert_active` | `cordis.fiber` | 已验证 | test_component.py、test_replace.py |
-| `_resolve`（配置管线入口） | fiber.ts:256-259 | `_resolve` | `cordis.fiber` | 已验证 | test_fiber.py、test_replace.py |
-| `_execute`（函数 / 可空 / Promise / 同步迭代器 / 异步迭代器） | fiber.ts:261-311 | `_execute` + `consume_async`（`finally` 关闭过期迭代器） | `cordis.fiber` | 已验证 | test_dispose.py、test_update.py |
-| `effect`（收集、meta 层级、epoch、`wrapper.then`） | fiber.ts:313-378 | `effect` + `AsyncDisposable`（await 得到"待执行的 dispose 函数"） | `cordis.fiber` | 已验证 | test_dispose.py |
-| `getEffects` | fiber.ts:380-384 | `get_effects` | `cordis.fiber` | 已验证 | test_dispose.py |
-| `_getState` / `_updateState` | fiber.ts:386-406 | `_get_state` / `_update_state` | `cordis.fiber` | 已验证 | test_fiber.py（状态转移） |
-| `_checkImpl` | fiber.ts:408-420 | `_check_impl` | `cordis.fiber` | 已验证 | test_isolate.py、test_replace.py |
-| `_replace` | fiber.ts:422-437 | `_replace` | `cordis.fiber` | 已验证 | test_replace.py |
-| `_refresh` / `_setEpoch`（epoch 字符串） | fiber.ts:439-469 | `_refresh` / `_set_epoch` | `cordis.fiber` | 已验证 | test_update.py、test_fiber.py |
-| `_reload`（superseded load 清理） | fiber.ts:471-500 | `_reload` | `cordis.fiber` | 已验证 | test_update.py |
-| `_unload`（等待 dependents、并发 dispose、释放 provider） | fiber.ts:502-539 | `_unload` | `cordis.fiber` | 已验证 | test_service_dispose.py |
-| `await` | fiber.ts:541-547 | `await_`（Python 关键字） | `cordis.fiber` | 已验证 | test_fiber.py、test_update.py |
-| `restart` | fiber.ts:549-555 | `restart` | `cordis.fiber` | 已验证 | test_service.py、test_update.py |
-| `update`（监听器可否决；失败不泄露为 unhandled rejection） | fiber.ts:557-577 | `update` | `cordis.fiber` | 偏离 | 偏离记录 4 |
-| `use()` 返回的 `Object.create(fiber)` 包装 | fiber.ts:249-253 | 直接返回 `Fiber` 本体（`__await__` 提供 awaitable 语义） | `cordis.fiber` | 偏离 | 偏离记录 5 |
+| `FiberState`（含 `UPDATING`） | fiber.ts:90-98 | `FiberState`（`enum.Enum`） | `cordis.fiber` | 已验证 | test_fiber.py、test_update.py |
+| `Update` / `createUpdate` | fiber.ts:100-111 | `Update` / `_create_update`（`mark_handled`） | `cordis.fiber` | 已验证 | test_update.py |
+| `CordisError` / `Code`（新增 `UPDATE_SUPERSEDED`） | fiber.ts:113-126 | `CordisError`（`Code` 内嵌 `enum`） | `cordis.fiber` | 已验证 | test_component.py（inactive context）、test_update.py |
+| `Fiber.Options` | fiber.ts:130-137 | `FiberOptions`（回调以 fiber 为首参；`getStack` 见 utils.ts 的"不需要"） | `cordis.fiber` | 已验证 | test_update.py、test_fiber.py |
+| `Fiber` 构造器（root / plugin 两分支、`internal/plugin`、`ctx.use()` effect 及其 `dispose_use` 顺序） | fiber.ts:139-257 | `Fiber.__init__`（根 fiber 的 `dispose` 返回可多次 await 的 Future） | `cordis.fiber` | 已验证 | test_component.py、test_fiber.py、test_service_dispose.py |
+| `leak` | fiber.ts:259-266 | `leak` | `cordis.fiber` | 已验证 | test_fiber.py::TestFiberLeak |
+| `name` getter（向根回溯） | fiber.ts:268-275 | `name` property | `cordis.fiber` | 已验证 | test_component.py（context inspect）、test_logger.py |
+| `assertActive` | fiber.ts:277-280 | `assert_active` | `cordis.fiber` | 已验证 | test_component.py、test_replace.py |
+| `_resolve`（配置管线入口） | fiber.ts:282-285 | `_resolve` | `cordis.fiber` | 已验证 | test_fiber.py、test_replace.py |
+| `_resolveUpdate`（从最新往回，首个解析成功者生效，其余以 `UPDATE_SUPERSEDED` 拒绝） | fiber.ts:287-310 | `_resolve_update` | `cordis.fiber` | 已验证 | test_update.py |
+| `_applyUpdate` / `_callback`（提交配置；`commit` / `dispose` 回调的失败只记录） | fiber.ts:312-330 | `_apply_update` / `_callback` | `cordis.fiber` | 已验证 | test_update.py、test_fiber.py |
+| `_execute`（函数 / 可空 / Promise / 同步迭代器 / 异步迭代器） | fiber.ts:332-382 | `_execute` + `consume_async`（`finally` 关闭过期迭代器） | `cordis.fiber` | 已验证 | test_dispose.py、test_update.py |
+| `effect`（收集、meta 层级、epoch、`wrapper.then`） | fiber.ts:384-449 | `effect` + `AsyncDisposable` | `cordis.fiber` | 已验证 | test_dispose.py |
+| `getEffects` | fiber.ts:451-455 | `get_effects` | `cordis.fiber` | 已验证 | test_dispose.py |
+| `_isAvailable`（`ACTIVE` 与 `UPDATING` 都提供服务） | fiber.ts:457-460 | `Fiber._is_available`（静态方法） | `cordis.fiber` | 已验证 | test_service.py、test_update.py |
+| `_getState` / `_updateState`（状态发布后通知服务可用性变化） | fiber.ts:462-487 | `_get_state` / `_update_state` | `cordis.fiber` | 已验证 | test_fiber.py（状态转移）、test_update.py |
+| `_checkImpl` | fiber.ts:489-501 | `_check_impl` | `cordis.fiber` | 已验证 | test_isolate.py、test_replace.py |
+| `_replace` | fiber.ts:503-518 | `_replace` | `cordis.fiber` | 已验证 | test_replace.py |
+| `_refresh` / `_setEpoch`（epoch 字符串） | fiber.ts:520-550 | `_refresh` / `_set_epoch` | `cordis.fiber` | 已验证 | test_update.py、test_fiber.py |
+| `_reload`（失败值存入 `_failure`；superseded load 清理） | fiber.ts:552-573 | `_reload` | `cordis.fiber` | 已验证 | test_update.py |
+| `_continue`（load 或 update 结束后：目标已变则卸载，否则接手待处理更新） | fiber.ts:575-595 | `_continue` | `cordis.fiber` | 已验证 | test_update.py |
+| `_updateActive`（先解析更新再进 `UPDATING`；更新链计入 inertia） | fiber.ts:597-636 | `_update_active` | `cordis.fiber` | 已验证 | test_update.py |
+| `_unload`（等待 dependents、并发 dispose、释放 provider、INACTIVE 时接手待处理更新） | fiber.ts:638-681 | `_unload` | `cordis.fiber` | 已验证 | test_service_dispose.py、test_update.py |
+| `await`（deprecated） | fiber.ts:683-690 | `__await__`（`await fiber`）；`await_` 为 `@deprecated` 别名 | `cordis.fiber` | 已验证 | test_fiber.py、test_update.py |
+| `then` | fiber.ts:692-703 | `then` | `cordis.fiber` | 已验证 | test_fiber.py、test_replace.py |
+| `_bump` | fiber.ts:705-708 | `_bump` | `cordis.fiber` | 已验证 | test_update.py |
+| `restart`（同步） | fiber.ts:710-714 | `restart` | `cordis.fiber` | 已验证 | test_service.py、test_fiber.py |
+| `_updateInactive`（失败或未加载的 fiber 由一次生效的更新重新加载） | fiber.ts:716-736 | `_update_inactive` | `cordis.fiber` | 已验证 | test_update.py、test_fiber.py |
+| `update`（更新先入队、在配置被应用时才 resolve；失败不泄露为 unhandled rejection） | fiber.ts:738-754 | `update` | `cordis.fiber` | 已验证 | test_update.py |
 
 ### index.ts
 
 | JS | 位置 | Python | 位置 | 状态 | 依据 |
 | --- | ---- | ------ | ---- | ---- | ---- |
-| `export *`（七个模块） | index.ts:1-7 | `from .… import …` + `__all__` | `cordis/__init__.py` | 已验证 | 全部 215 用例经 `import cordis` 导入 |
+| `export *`（七个模块） | index.ts:1-7 | `from .… import …` + `__all__`（不再导出 `is_bailed`） | `cordis/__init__.py` | 已验证 | 全部 265 用例经 `import cordis` 导入 |
 
 ### logger.ts
 
 | JS | 位置 | Python | 位置 | 状态 | 依据 |
-| --- | ---- | ------ | ---- | ---- | ---- |
+| --- | --- | --- | --- | --- | --- |
 | `LoggerType` / `LoggerMethod` / `Formatter` | logger.ts:7-11 | 同名类型别名 | `cordis.logger` | 已实现 | |
 | `LoggerLevel` | logger.ts:13-18 | `LoggerLevel`（`IntEnum`） | `cordis.logger` | 已验证 | test_logger.py |
 | `Message` / `Exporter` | logger.ts:20-36 | 同名 dataclass | `cordis.logger` | 已验证 | test_logger.py |
-| `defaultFormatters` / `Logger.format` | logger.ts:38-49、80-112 | `default_formatters` / `Logger.format`（`%s %d %i %f %o %O %c %C`） | `cordis.logger` | 已实现 | 上游测试未断言格式化文本，以源码为准 |
-| `isAggregateError` | logger.ts:60-62 | `aggregate_errors`（读 `exceptions` 属性） | `cordis.logger` | 已验证 | test_logger.py |
-| `Logger.color` / `code` | logger.ts:65-78 | 同名静态方法（int32 哈希一致） | `cordis.logger` | 已实现 | 颜色输出未被上游测试断言 |
-| `Logger` 构造器与 `_method`（`cause` 剥离、聚合平铺） | logger.ts:114-144 | `Logger.__init__` / `_method` | `cordis.logger` | 已验证 | test_logger.py |
-| `c16` / `c256` | logger.ts:147-154 | 同名常量 | `cordis.logger` | 已实现 | |
-| `LoggerService.Intercept` | logger.ts:156-160 | `Intercept`（`TypedDict`） | `cordis.logger` | 已验证 | test_logger.py |
-| `LoggerService` 构造器（可调用化 + 缓冲 exporter） | logger.ts:178-203 | `LoggerService.__init__` / `_push`（`__call__` 提供可调用性） | `cordis.logger` | 已验证 | test_logger.py |
-| `exporter()` | logger.ts:205-211 | `exporter()` | `cordis.logger` | 已验证 | test_logger.py |
-| `[symbols.invoke]`（caller 识别、intercept、fiber 名） | logger.ts:213-224 | `LoggerService.__call__` | `cordis.logger` | 已验证 | test_logger.py |
-| `hyphenate`（`name ??= hyphenate(fiber.name)`） | logger.ts:1、218 | `hyphenate`，移植自 cosmokit 1.8.1 的 `paramCase`（`tokenize(source, [45, 95], 45)`） | `cordis.utils` | 已验证 | 与 cosmokit 1.8.1（`02e691c`，即 cordis `yarn.lock` 锁定的版本）在 Node 中差分比对：其 `tests/string.spec.ts` 的 `paramCase` 用例，以及穷举和随机共 655,516 个输入，零差异 |
-| 静态 `error/info/warn/debug` | logger.ts:226-232 | 同名方法（转调 `self()`） | `cordis.logger` | 已验证 | test_logger.py |
+| `stringify`（环引用输出 `[Circular]`） | logger.ts:39-50 | `_stringify` | `cordis.logger` | 已验证 | test_logger.py |
+| `safeFormat`（格式化抛错时回落为 `[unformattable]` 或原值） | logger.ts:54-64 | `_safe_format` | `cordis.logger` | 已验证 | test_logger.py::TestFormat |
+| `defaultFormatters` / `Logger.format` | logger.ts:66-77、135-170 | `default_formatters` / `Logger.format`（`%s %d %i %f %o %O %c %C`） | `cordis.logger` | 已实现 | 上游测试未断言格式化文本，以源码为准 |
+| `LoggerOptions` | logger.ts:79-83 | `LoggerOptions` | `cordis.logger` | 已实现 | |
+| `expandError`（`cause` 链、聚合成员、同一错误只记一次） | logger.ts:88-117 | `expand_error` | `cordis.logger` | 已验证 | test_logger.py |
+| `Logger.color` / `code` | logger.ts:120-133 | 同名静态方法（int32 哈希一致） | `cordis.logger` | 已实现 | 颜色输出未被上游测试断言 |
+| `Logger` 构造器与 `_method`（单个参数交给 `expandError` 决定） | logger.ts:172-191 | `Logger.__init__` / `_method` | `cordis.logger` | 已验证 | test_logger.py |
+| `_dispatch`（exporter 失败互不影响；连续失败按 `sn` 只报告一次） | logger.ts:195-241 | `_dispatch` | `cordis.logger` | 已验证 | test_logger.py::TestExporterFailures |
+| `_report` | logger.ts:243-248 | `_report` | `cordis.logger` | 已验证 | test_logger.py |
+| `c16` / `c256` | logger.ts:251-259 | 同名常量 | `cordis.logger` | 已实现 | |
+| `LoggerService.Intercept` | logger.ts:260-265 | `Intercept`（`TypedDict`） | `cordis.logger` | 已验证 | test_logger.py |
+| `_states` | logger.ts:281 | `_states`（`WeakKeyDictionary`） | `cordis.logger` | 已验证 | test_logger.py |
+| `LoggerService` 构造器（`bufferSize`、`buffer`、exporters） | logger.ts:284-309 | `LoggerService.__init__` / `_push`（`__call__` 提供可调用性） | `cordis.logger` | 已验证 | test_logger.py |
+| `exporter()` | logger.ts:311-317 | `exporter()` | `cordis.logger` | 已验证 | test_logger.py |
+| `[symbols.invoke]`（caller 识别、intercept、fiber 名） | logger.ts:319-330 | `LoggerService.__call__` | `cordis.logger` | 已验证 | test_logger.py |
+| `hyphenate`（`name ??= hyphenate(fiber.name)`） | logger.ts:1、324 | `hyphenate`，移植自 cosmokit 1.8.1 的 `paramCase`（`tokenize(source, [45, 95], 45)`） | `cordis.utils` | 已验证 | 与 cosmokit 1.8.1（`02e691c`，即 cordis `yarn.lock` 锁定的版本）在 Node 中差分比对：其 `tests/string.spec.ts` 的 `paramCase` 用例，以及穷举和随机共 655,516 个输入，零差异 |
+| 静态 `error/info/warn/debug`（static block） | logger.ts:332-338 | 同名方法（转调 `self()`） | `cordis.logger` | 已验证 | test_logger.py |
 
 ### reflect.ts
 
 | JS | 位置 | Python | 位置 | 状态 | 依据 |
-| --- | ---- | ------ | ---- | ---- | ---- |
+| --- | --- | --- | --- | --- | --- |
 | `enhanceAccessError` / `createAccessError`（堆栈拼接的占位错误） | reflect.ts:23-36 | — | — | 不需要 | Python 在访问点直接抛出，traceback 天然以调用方开头（test_reflect.py 以此验证） |
 | `RESERVED_WORDS` / `isSpecialProperty` | reflect.ts:38-49 | `RESERVED_WORDS` / `is_special_property`（+ `_is_number_string`） | `cordis.reflect` | 已验证 | test_reflect.py、test_std.py |
-| `Property.Service` / `Property.Accessor` | reflect.ts:71-83 | 同名嵌套类 | `cordis.reflect` | 已验证 | test_associate.py、test_std.py |
-| `Impl` | reflect.ts:85-95 | `Impl`（`release` 为 `Future`） | `cordis.reflect` | 已验证 | test_service_dispose.py |
-| `locate` | reflect.ts:103-122 | `locate` | `cordis.reflect` | 已验证 | test_shadow.py、test_service.py |
+| `Property.Service` / `Property.Accessor` | reflect.ts:73-83 | 同名嵌套类 | `cordis.reflect` | 已验证 | test_associate.py、test_std.py |
+| `Impl` | reflect.ts:84-95 | `Impl`（`release` 为 `Future`） | `cordis.reflect` | 已验证 | test_service_dispose.py |
+| `locate`（沿 def site 的隔离表上溯到 fiber 的隔离表） | reflect.ts:103-122 | `locate`（隔离表 `ChainMap` 的第二层即 JS 的原型） | `cordis.reflect` | 已验证 | test_shadow.py、test_service.py、test_update.py |
 | handler `get`（accessor → `internal/get` → `locate`） | reflect.ts:126-155 | `Context._get` / `Context._access` | `cordis.context` | 已验证 | test_reflect.py、test_shadow.py |
 | handler `set`（accessor → `internal/set` → `reflect.set`） | reflect.ts:157-181 | `Context._set` | `cordis.context` | 已验证 | test_reflect.py、test_std.py |
 | handler `has` | reflect.ts:183-189 | `Context.__contains__` | `cordis.context` | 已验证 | test_std.py |
 | `store` / `props` / 混入表 | reflect.ts:192-206 | 同名字段 + `__init__` 的四次 `mixin` | `cordis.reflect` | 已验证 | test_std.py（`ctx.reflect.get` 等） |
-| `get` / `_getImpl` / `set` | reflect.ts:208-231 | `get` / `_get_impl` / `set` | `cordis.reflect` | 已验证 | test_isolate.py、test_reflect.py |
+| `get` / `_getImpl`（`UPDATING` 期间服务同样可用）/ `set` | reflect.ts:208-231 | `get` / `_get_impl` / `set` | `cordis.reflect` | 已验证 | test_isolate.py、test_reflect.py、test_service.py |
 | `provide`（含 `withdraw` 等待 dependents） | reflect.ts:233-269 | `provide` | `cordis.reflect` | 已验证 | test_service_dispose.py |
-| `notify`（过滤、`symbols.filter` 派生 ctx） | reflect.ts:271-290 | `notify`（`_child` + `_filter`） | `cordis.reflect` | 已验证 | test_isolate.py、test_reflect.py |
-| `accessor` / `namespace` | reflect.ts:292-309 | `accessor` / `namespace` | `cordis.reflect` | 已验证 | test_std.py |
-| `mixin`（对象与字符串两种 source） | reflect.ts:311-337 | `mixin` | `cordis.reflect` | 已验证 | test_associate.py、test_std.py |
-| `trace` | reflect.ts:339-341 | `trace` | `cordis.reflect` | 已实现 | 上游测试未直接覆盖 |
-| `bind` | reflect.ts:343-352 | `bind` → `Bound` | `cordis.reflect` | 已验证 | test_events.py、test_shadow.py |
+| `notify`（过滤、`symbols.filter` 派生 ctx；监听器失败交由 logger） | reflect.ts:271-294 | `notify`（`_child` + `_filter`） | `cordis.reflect` | 已验证 | test_isolate.py、test_reflect.py、test_update.py |
+| `accessor` / `namespace` | reflect.ts:296-313 | `accessor` / `namespace` | `cordis.reflect` | 已验证 | test_std.py |
+| `mixin`（对象与字符串两种 source） | reflect.ts:315-341 | `mixin` | `cordis.reflect` | 已验证 | test_associate.py、test_std.py |
+| `trace` | reflect.ts:343-345 | `trace` | `cordis.reflect` | 已实现 | 上游测试未直接覆盖 |
+| `bind` | reflect.ts:347-356 | `bind` → `Bound` | `cordis.reflect` | 已验证 | test_events.py、test_shadow.py |
 
 ### registry.ts
 
 | JS | 位置 | Python | 位置 | 状态 | 依据 |
-| --- | ---- | ------ | ---- | ---- | ---- |
+| --- | --- | --- | --- | --- | --- |
 | `isApplicable` | registry.ts:7-9 | `is_applicable` | `cordis.registry` | 已验证 | test_component.py |
 | `Inject` 装饰器（class / method 两路，原型链合并） | registry.ts:17-40 | `Inject`（装饰时把基类的 `inject` 解析合并进自身 dict） | `cordis.registry` | 已验证 | test_decorator.py |
 | `Inject.resolve`（`checkProto` 原型链合并） | registry.ts:42-61 | `Inject.resolve`（装饰时已合并，故无 `checkProto` 对应物） | `cordis.registry` | 已验证 | test_replace.py、test_intercept.py |
 | `Component` 类型族（Function / Constructor / Object） | registry.ts:63-100 | `Component`（`type` 别名）+ `ComponentObject`（`Protocol`）+ `ObjectComponent`（框架自建对象组件） | `cordis.registry` | 已验证 | test_component.py、test_replace.py |
 | `Component.Runtime` | registry.ts:94-99 | `Runtime` | `cordis.registry` | 已验证 | test_component.py |
-| `RegistryService` 构造器 | registry.ts:132-137 | `RegistryService.__init__` | `cordis.registry` | 已验证 | 全部 215 用例 |
-| `counter` / `size` | registry.ts:139-145 | 同名 property | `cordis.registry` | 已验证 | test_component.py |
-| `resolve` / `_forward` / `_create` / `get` / `has` / `_unregister` | registry.ts:147-185 | 同名方法 | `cordis.registry` | 已验证 | test_replace.py |
-| `replace`（别名链、fiber 迁移） | registry.ts:187-211 | `replace` | `cordis.registry` | 已验证 | test_replace.py |
-| `keys` / `values` / `entries` / `forEach` | registry.ts:213-227 | `keys` / `values` / `entries` / `for_each` | `cordis.registry` | 已验证 | test_component.py |
-| `inject` | registry.ts:229-231 | `inject` | `cordis.registry` | 已验证 | test_service.py、test_intercept.py |
-| `plugin`（deprecated） | registry.ts:233-237 | `plugin`（`@deprecated`，无 `getStack`） | `cordis.registry` | 已验证 | test_component.py |
-| `use` | registry.ts:239-254 | `use` | `cordis.registry` | 已验证 | 全部 215 用例 |
+| `GetComponentInstance`（类组件的 fiber 解析为实例，其余为 `void`） | registry.ts:119-122 | `use` / `plugin` 的 `@overload`（`Fiber[I]` / `Fiber[None]`）；`inject` → `Fiber[None]` | `cordis.registry` | 已验证 | test_fiber.py::TestAwaitFiber |
+| `RegistryService` 构造器 | registry.ts:140-145 | `RegistryService.__init__` | `cordis.registry` | 已验证 | 全部 265 用例 |
+| `counter` / `size` | registry.ts:147-153 | 同名 property | `cordis.registry` | 已验证 | test_component.py |
+| `resolve` / `_forward` / `_create` / `get` / `has` / `_unregister` | registry.ts:155-193 | 同名方法 | `cordis.registry` | 已验证 | test_replace.py |
+| `replace`（别名链、fiber 迁移） | registry.ts:195-219 | `replace` | `cordis.registry` | 已验证 | test_replace.py |
+| `keys` / `values` / `entries` / `forEach` | registry.ts:221-235 | `keys` / `values` / `entries` / `for_each` | `cordis.registry` | 已验证 | test_component.py |
+| `inject` | registry.ts:237-239 | `inject` | `cordis.registry` | 已验证 | test_service.py、test_intercept.py |
+| `plugin`（deprecated） | registry.ts:241-245 | `plugin`（`@deprecated`，无 `getStack`） | `cordis.registry` | 已验证 | test_component.py、test_fiber.py |
+| `use` | registry.ts:247-258 | `use` | `cordis.registry` | 已验证 | 全部 265 用例 |
 
 ### service.ts
 
@@ -235,35 +260,50 @@
 ### utils.ts
 
 | JS | 位置 | Python | 位置 | 状态 | 依据 |
-| --- | ---- | ---- | ---- | ---- | ---- |
+| --- | --- | --- | --- | --- | --- |
 | `DisposableList`（head/tail 双 `Map` + `WeakMap`） | utils.ts:8-53 | `DisposableList`（`id()` 键代替 WeakMap） | `cordis.utils` | 已验证 | test_utils.py |
 | `Tracker` | utils.ts:55-59 | `Tracker` | `cordis.utils` | 已验证 | test_shadow.py、test_service.py |
 | `symbols` 表 | utils.ts:61-87 | 属性名约定（见"语言机制"） | `cordis.utils` | 已实现 | |
 | `isConstructor`（排除箭头/async/generator） | utils.ts:92-102 | `is_constructor`（`inspect.isclass`；Python 仅类可构造） | `cordis.utils` | 已验证 | test_service.py、test_fiber.py |
 | `joinPrototype` / `createCallable`（可调用服务） | utils.ts:104-111、239-246 | `Overlay.__call__`（`__class__` 指向目标类型）；`LoggerService.__call__` | `cordis.utils`、`cordis.logger` | 已验证 | test_invoke.py、test_logger.py |
-| `isObject` / `isNullable` | utils.ts:113-115 | `is_object`（enum 成员视作原始值）/ `is_nullable` | `cordis.utils` | 已验证 | test_events.py |
+| `isObject` / `isNullable` | utils.ts:113-115 | `is_object`（按 `type(value).__mro__` 判断，不对值调 `isinstance`；enum 成员视作原始值）/ `is_nullable` | `cordis.utils` | 已验证 | test_events.py、test_logger.py |
 | `getPropertyDescriptor` | utils.ts:117-124 | `get_property_descriptor`（穿透视图与 MRO） | `cordis.utils` | 已验证 | test_service.py（属性注入） |
 | `getTraceable` | utils.ts:126-134 | `get_traceable` | `cordis.utils` | 已验证 | test_shadow.py |
-| `createTraceable` / `applyTraceable`（def site / use site / shadow） | utils.ts:150-237 | `create_traceable` / `apply_traceable` / `Traceable._get` / `_set` | `cordis.utils` | 已验证 | test_shadow.py、test_associate.py |
-| `handleError` / `composeError` / `buildStack`（长堆栈拼接） | utils.ts:248-298 | — | — | 不需要 | Python 异常自带完整 traceback；JS 机制为弥补 async 栈断裂，测试改为校验 traceback 帧（test_reflect.py::test_access_error） |
+| `withProps` / `withProp` / `createShadow` / `createShadowMethod` | utils.ts:136-172 | `with_props` / `with_prop` / `Traceable._create_shadow` / `ShadowMethod` | `cordis.utils` | 已验证 | test_service.py、test_invoke.py、test_shadow.py |
+| `createTraceable` / `applyTraceable`（def site / use site / shadow） | utils.ts:177-237 | `create_traceable` / `apply_traceable` / `Traceable._get` / `_set` | `cordis.utils` | 已验证 | test_shadow.py、test_associate.py |
+| `handleError` / `composeError` / `buildStack`（长堆栈拼接） | utils.ts:248-286、298-301 | — | — | 不需要 | Python 异常自带完整 traceback；JS 机制为弥补 async 栈断裂，测试改为校验 traceback 帧（test_reflect.py::test_access_error） |
+| `formatError`（把非 Error 的抛出值包成 Error） | utils.ts:288-296 | — | — | 不需要 | Python 只能抛异常实例，见偏离记录 4 |
 
 ### 测试即规格
 
 | JS | 位置 | Python | 位置 | 状态 | 依据 |
-| --- | ---- | ------ | ---- | ---- | ---- |
-| `tests/utils.ts`（withTimers、sleep、Session、Filter、Counter、getHookSnapshot） | tests/utils.ts:1-94 | `tests/utils.py`（looptime 标记、`sleep`/`flush`/`advance`、`Symbol`、`Session.filter`、`Filter`、`Counter`、`get_hook_snapshot`、`Fn` 记录函数） | `tests/utils.py` | 已验证 | 全部 215 用例 |
+| --- | --- | --- | --- | --- | --- |
+| `tests/utils.ts`（withTimers、captureLogs、sleep、Session、Filter、Counter、getHookSnapshot） | tests/utils.ts:1-104 | `tests/utils.py`（looptime 标记、`capture_logs`、`Unhandled`、`Deferred`、`promise_all`、`race`、`sleep`/`flush`/`advance`、`Symbol`、`Session.filter`、`Filter`、`Counter`、`get_hook_snapshot`、`Fn` 记录函数） | `tests/utils.py` | 已验证 | 全部 265 用例 |
 | `withTimers` / `vi.useFakeTimers` | tests/utils.ts:5-15 | `@pytest.mark.looptime`（looptime 假定时器） | `tests/test_dispose.py`、`tests/test_fiber.py` | 已验证 | dispose/fiber 的定时器用例 |
 | `vi.advanceTimersByTimeAsync` / `vi.runAllTimersAsync` | 各 spec | `advance()`（`asyncio.sleep(ms/1000)` + 排空就绪队列）/ `run_all_timers()` | `tests/utils.py` | 已验证 | 同上 |
+| `captureLogs(ctx)` | tests/utils.ts:18-25 | `capture_logs(ctx)`（`Logs` 按类型收集 `Message`） | `tests/utils.py` | 已验证 | test_events.py、test_fiber.py、test_logger.py 等 |
+| `Promise.withResolvers()` | 各 spec | `Deferred()` | `tests/utils.py` | 已验证 | test_update.py、test_fiber.py、test_service_dispose.py |
+| `Promise.all([…fiber…])` | 各 spec | `promise_all(…)`：调用当下即开始等待（`fiber.then()`）。`asyncio.gather()` 对 awaitable 对象要到下一轮循环才启动，期间才开工的 fiber 会被多等 | `tests/utils.py` | 已验证 | test_service_dispose.py（transitive dependencies）、test_replace.py |
+| `process.on('unhandledRejection', …)` | 各 spec | `Unhandled`（`loop.set_exception_handler`，`collect()` 先 `gc.collect()`） | `tests/utils.py` | 已验证 | test_events.py、test_logger.py |
 | `it.each` | 各 spec | `@pytest.mark.parametrize` | 各 `test_*.py` | 已验证 | test_events.py、test_update.py 等 |
-| `mock.fn`（node:test） | 各 spec | `tests.utils.Fn`（记录调用、可换实现） | `tests/utils.py` | 已验证 | 全部 215 用例 |
-| 18 个 spec 文件、215 个用例 | tests/*.spec.ts | 18 个 `test_*.py`、215 个用例，断言一一对应（注明处除外） | `tests/` | 已验证 | `pytest`：215 passed |
+| `mock.fn`（node:test） | 各 spec | `tests.utils.Fn`（记录调用、可换实现） | `tests/utils.py` | 已验证 | 全部 265 用例 |
+| 18 个 spec 文件、269 个用例 | tests/*.spec.ts | 18 个 `test_*.py`、265 个用例，断言一一对应（注明处除外；少 4 个见偏离记录 4） | `tests/` | 已验证 | `pytest`：265 passed |
+
+
+
+> 依据 [cordiverse/cordis](https://github.com/cordiverse/cordis) `main` 分支的 `packages/core`，取 `main` 的最新提交 `60f62e3`（2026-12-05）。
+> 本文规定移植的原则和验收标准。行为细节以源码和 `packages/core/tests` 为准，不在这里展开。
 
 ## 偏离记录
 
 | 行为 | JS 版 | Python 版 | 理由 |
 | ---- | ----- | --------- | ---- |
 | 1. 访问与拒绝类错误的异常类型 | `TypeError`（代理 trap 抛出）或 `Error` | 属性访问错误为 `AttributeError`（without inject / without provide / in inactive context）；拒绝与重名注册为 `RuntimeError`；错误**消息逐字保留** | Python 的属性协议以 `AttributeError` 表达属性失败，跟随宿主语言惯例（原则 2）；测试按消息匹配 |
-| 2. `ctx.extend(meta)` 对属性描述符的处理 | `Object.defineProperty` 原样拷贝描述符，`meta` 中的 getter 在派生上下文上继续求值 | 只拷贝**值**（`vars(meta)` / 映射条目） | 分层以值为单位（`ChainMap`）；上游 215 个用例均传普通值，getter 场景无行为规格 |
+| 2. `ctx.extend(meta)` 对属性描述符的处理 | `Object.defineProperty` 原样拷贝描述符，`meta` 中的 getter 在派生上下文上继续求值 | 只拷贝**值**（`vars(meta)` / 映射条目） | 分层以值为单位（`ChainMap`）；上游 269 个用例均传普通值，getter 场景无行为规格 |
 | 3. 空聚合错误的构造 | `new Error('empty aggregate'); error.errors = []` 任意可构造 | `ExceptionGroup` 拒绝空组；测试以带 `exceptions = []` 属性的子类代之 | 语言限制；框架侧行为一致（读 `exceptions` 属性，为空则按普通错误记录，test_logger.py 验证） |
-| 4. `fiber.update()` 被监听器否决时的返回值 | `undefined` | 已完成的 Future（`resolved(None)`） | `void \| Promise` 并集在 Python 统一为可 await 对象；可观察行为一致（可 await、失败不会成为 unhandled rejection） |
-| 5. `ctx.use()` 的返回值 | 以 fiber 为原型的包装对象，附 `then`（await 后得到 fiber） | `Fiber` 本体，`__await__` 直接提供 awaitable 语义 | Python 无需包装即可兼作 fiber 与 awaitable；`uid` / `state` / `inertia` 的读取与 JS 一致（test_fiber.py 已注明） |
+| 4. fiber.spec 中 `thrown` 的取值 | `[undefined, null, 0, '', 'plain', { code: 1 }, Symbol('thrown')]`：任何值都能 `throw`，fiber 对每一种都以该值失败 | 只能 `raise` 异常实例，译为 5 个形态各异的异常：`BaseException("base")`、`Exception()`、`ValueError("plain")`、`OSError(1, "with code")`、`str()` 抛错的 `Unprintable()` | 语言限制。用例验证的是"不论抛出什么，fiber 都以该值失败并只记录一次"，Python 里对应的取值空间是各种形态的异常；两组各少 2 个，故 Python 共 265 个用例。连带上游把非 Error 值包成 Error 的 `formatError` 无需移植 |
+| 5. 取消类异常 | `catch` 捕获一切，没有取消类异常的概念 | 凡对应 JS `catch` 的位置用 `except BaseException`，遇 `SIGNALS`（`asyncio.CancelledError`、`GeneratorExit`、`KeyboardInterrupt`、`SystemExit`）原样抛出，不当作组件失败 | 这几种 `BaseException` 表达的是"停止执行"而非"组件失败"；一律捕获会吞掉任务取消与生成器关闭，使 fiber 卡在加载中。JS 无对应物 |
+| 6. replace.spec 的 `Promise.race([provider.restart(), sleep(1000).then(…)])` | `restart()` 同步返回 `undefined`，`Promise.resolve(undefined)` 立即完成，race 实际只验证 provider 在 1 秒内 settle | `provider.restart()` 之后 `await race(provider, not_settled())` | Python 的 `restart()` 同步返回 `None`，不可 await；断言不变 |
+| 7. 测试替身 | cause 的 getter 抛错；被撤销的 Proxy；`toJSON()` 抛错；`1n`（bigint）；`process.on('unhandledRejection')` | `__cause__` property 抛错的异常类；`__class__` property 抛错的类；`__dict__` property 抛错的类；`int`（Python 无 bigint）；`Unhandled`（`loop.set_exception_handler` + `gc.collect()`） | Python 无 Proxy、bigint 与进程级 unhandledRejection 事件；被检查的属性一致（test_logger.py、test_events.py） |
+| 8. reflect.spec "service injection" 的等待 | 两层组件都不 await，内层断言失败不会使用例失败 | 额外 await 外层与内层 fiber | 让断言真正决定用例结果；不改变被检查的行为 |
+| 9. 错误的字符串形式 | `String(error)` 带类名前缀，如 `Error: cannot export bad` | `str(error)` 只有消息，如 `cannot export bad` | Python 异常的 `str()` 不带类名；日志测试里比较错误文本的期望值据此书写（记录的仍是同一个错误对象） |

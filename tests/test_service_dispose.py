@@ -9,7 +9,7 @@ import pytest
 
 from cordis import Context, Service
 
-from .utils import Deferred, mock, set_immediate
+from .utils import Deferred, mock, promise_all, set_immediate
 
 
 @pytest.fixture
@@ -56,12 +56,14 @@ class TestServiceDisposal:
         self, action
     ):
         root = Context()
-        provider = await root.use(lambda ctx: ctx.provide("foo", {"value": 1}))
+        provider = root.use(lambda ctx: ctx.provide("foo", {"value": 1}))
+        await provider
 
         def component(ctx: Context) -> None:
             ctx.isolate("foo").provide("foo", {"outer": ctx.foo})
 
-        consumer = await root.inject(["foo"], component)
+        consumer = root.inject(["foo"], component)
+        await consumer
         if action == "root":
             task = root.fiber.dispose()
         elif action == "provider":
@@ -85,7 +87,8 @@ class TestServiceDisposal:
         root = Context()
         gate = Deferred()
         timeline: list[str] = []
-        provider = await root.use(lambda ctx: None)
+        provider = root.use(lambda ctx: None)
+        await provider
         withdraw = provider.ctx.provide("foo", {})
 
         async def component(ctx: Context):
@@ -95,7 +98,8 @@ class TestServiceDisposal:
 
             return disposer
 
-        consumer = await root.inject(["foo"], component)
+        consumer = root.inject(["foo"], component)
+        await consumer
         disposing = consumer.dispose()
         state: dict = {}
 
@@ -118,10 +122,12 @@ class TestServiceDisposal:
     ):
         root = Context()
         gate = Deferred()
-        provider = await root.use(lambda ctx: None)
+        provider = root.use(lambda ctx: None)
+        await provider
         withdraw = provider.ctx.provide("foo", {})
         provider.ctx.provide("bar", {})
-        first = await root.inject(["foo"], lambda ctx: None)
+        first = root.inject(["foo"], lambda ctx: None)
+        await first
 
         async def component(ctx: Context):
             async def disposer() -> None:
@@ -129,7 +135,8 @@ class TestServiceDisposal:
 
             return disposer
 
-        second = await root.inject(["bar"], component)
+        second = root.inject(["bar"], component)
+        await second
         disposing = second.dispose()
         state: dict = {}
 
@@ -157,7 +164,8 @@ class TestServiceDisposal:
             services.timeline,
             services.is_closed,
         )
-        provider = await root.use(Provider)
+        provider = root.use(Provider)
+        await provider
 
         def component(ctx: Context) -> None:
             def effect():
@@ -169,11 +177,14 @@ class TestServiceDisposal:
 
             ctx.effect(effect)
 
-        consumer = await root.inject(["foo"], component)
+        consumer = root.inject(["foo"], component)
+        await consumer
         if action == "root":
             task = root.fiber.dispose()
         elif action == "restart":
-            task = provider.restart()
+            # JS: `Promise.resolve(provider.restart()).then(() => provider)`
+            provider.restart()
+            task = provider
         elif action == "consumer first":
             task = asyncio.gather(consumer.dispose(), provider.dispose())
         elif action == "provider first":
@@ -188,7 +199,7 @@ class TestServiceDisposal:
         assert closed_during_drain is False
         assert timeline == ["consumer read: open", "provider closed"]
         if action == "restart":
-            await consumer.await_()
+            await consumer
             assert consumer.ctx.foo is not None
         await root.fiber.dispose()
 
@@ -224,8 +235,9 @@ class TestServiceDisposal:
 
             fibers.append(ctx.inject(["bar"], last))
 
-        owner = await root.use(component)
-        await asyncio.gather(*(fiber.await_() for fiber in fibers))
+        owner = root.use(component)
+        await owner
+        await promise_all(*fibers)
         task = owner.dispose()
         await set_immediate()
         closed_during_drain = is_closed()
@@ -251,7 +263,8 @@ class TestServiceDisposal:
         error = RuntimeError("setup failed")
         log = mock()
         root.logger.error = log
-        provider = await root.use(Provider)
+        provider = root.use(Provider)
+        await provider
 
         def component(ctx: Context):
             async def gen():
@@ -407,8 +420,9 @@ class TestServiceDisposal:
 
             consumer.append(ctx.inject(["foo"], dependent))
 
-        owner = await root.use(owner)
-        await asyncio.gather(provider[0].await_(), consumer[0].await_())
+        owner = root.use(owner)
+        await owner
+        await promise_all(provider[0], consumer[0])
         task = owner.dispose() if owner_shutdown else provider[0].dispose()
         await set_immediate()
         closed_during_drain = state["closed"]
@@ -432,8 +446,9 @@ class TestServiceDisposal:
 
             ctx.effect(effect)
 
-        owner = await root.use(component)
-        await child[0].await_()
+        owner = root.use(component)
+        await owner
+        await child[0]
         await owner.dispose()
         assert read.call_count == 1
 
@@ -459,7 +474,7 @@ class TestServiceDisposal:
             child.append(ctx.use(child_component))
 
         await root.inject(["foo"], component)
-        await child[0].await_()
+        await child[0]
         task = root.fiber.dispose()
         await set_immediate()
         closed_during_drain = is_closed()
@@ -476,7 +491,8 @@ class TestServiceDisposal:
             services.timeline,
             services.is_closed,
         )
-        provider = await root.use(Provider)
+        provider = root.use(Provider)
+        await provider
 
         async def component(ctx: Context):
             async def disposer() -> None:
@@ -509,7 +525,8 @@ class TestServiceDisposal:
             ctx.isolate("foo", second).provide("foo", {})
             return closed
 
-        provider = await root.use(provider)
+        provider = root.use(provider)
+        await provider
 
         def component(ctx: Context):
             async def disposer() -> None:
@@ -519,7 +536,8 @@ class TestServiceDisposal:
 
             return disposer
 
-        consumer = await root.isolate("foo", first).inject(["foo"], component)
+        consumer = root.isolate("foo", first).inject(["foo"], component)
+        await consumer
         task = root.fiber.dispose() if root_shutdown else provider.dispose()
         await set_immediate()
         closed_during_drain = closed.call_count
@@ -538,7 +556,8 @@ class TestServiceDisposal:
         old_cleanup = Deferred()
         new_setup = Deferred()
         versions: list[int] = []
-        provider = await root.use(lambda ctx: None)
+        provider = root.use(lambda ctx: None)
+        await provider
         withdraw = provider.ctx.provide("foo", SimpleNamespace(version=1))
 
         async def component(ctx: Context):
@@ -552,7 +571,8 @@ class TestServiceDisposal:
 
             return disposer
 
-        consumer = await root.inject(["foo"], component)
+        consumer = root.inject(["foo"], component)
+        await consumer
         state: dict = {}
 
         withdrawal = withdraw()
@@ -570,7 +590,7 @@ class TestServiceDisposal:
         current_version = foo.version if foo is not None else None
         new_setup.resolve()
         await task
-        await consumer.await_()
+        await consumer
         assert withdrawn_before_setup is True
         assert current_version == 2
         assert versions == [1, 1, 2]
@@ -588,7 +608,8 @@ class TestServiceDisposal:
             services.is_closed,
         )
         current = Deferred()
-        provider = await root.use(Provider)
+        provider = root.use(Provider)
+        await provider
         withdraw = provider.ctx.provide("bar", {})
 
         async def on_foo(ctx: Context):
@@ -655,7 +676,7 @@ class TestServiceDisposal:
         task = asyncio.ensure_future(withdrawing())
         root.provide("foo", SimpleNamespace(version=2))
         setup.resolve()
-        await consumer.await_()
+        await consumer
         await set_immediate()
         withdrawn_after_setup = state.get("withdrawn", False)
         current_version = consumer.ctx.foo.version

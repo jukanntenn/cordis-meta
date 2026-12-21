@@ -4,7 +4,7 @@ A Python port of ``packages/core`` of cordiverse/cordis. See PORTING.md for the 
 """
 
 from .context import Context
-from .events import DispatchMode, EventOptions, EventsService, Hook, is_bailed
+from .events import DispatchMode, EventOptions, EventsService, Hook
 from .fiber import (
     AsyncDisposable,
     CordisError,
@@ -123,7 +123,6 @@ __all__ = [
     "hyphenate",
     "invoke",
     "is_applicable",
-    "is_bailed",
     "is_constructor",
     "is_nullable",
     "is_object",

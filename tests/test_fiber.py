@@ -8,13 +8,34 @@ from typing import Any, cast
 
 import pytest
 
-from cordis import FiberState, Issue, Service, ValidationError
+from cordis import FiberOptions, FiberState, Issue, Service, ValidationError
 
-from .utils import advance, event, mock, run_all_timers, sleep
+from .utils import Deferred, advance, capture_logs, event, mock, promise_all, run_all_timers, sleep
 
 
 def boom(ctx, config):
     raise RuntimeError("boom")
+
+
+class Unprintable(Exception):
+    def __str__(self) -> str:
+        raise RuntimeError("no text")
+
+
+# JS: `undefined, null, 0, '', 'plain', { code: 1 }, Symbol('thrown')`. Any value may be thrown,
+# and the fiber fails on each of them. Python only raises exception instances, so these differ in
+# kind instead: not an `Exception`, bare, with an argument, with an errno, and one without a text.
+thrown = [
+    pytest.param(BaseException("base"), id="BaseException"),
+    pytest.param(Exception(), id="Exception"),
+    pytest.param(ValueError("plain"), id="ValueError"),
+    pytest.param(OSError(1, "with code"), id="OSError"),
+    pytest.param(Unprintable(), id="Unprintable"),
+]
+
+
+def unreachable() -> None:
+    pytest.fail("unreachable")
 
 
 class TestFiber:
@@ -82,7 +103,8 @@ class TestFiber:
             def __init__(self, ctx) -> None:
                 super().__init__(ctx, "foo")
 
-        provider = await root.use(Foo)
+        provider = root.use(Foo)
+        await provider
 
         def component(ctx):
             async def disposer():
@@ -104,8 +126,7 @@ class TestFiber:
 
     async def test_component_error(self, root):
         callback = mock()
-        error = mock()
-        root.logger.error = error
+        logs = capture_logs(root)
 
         def apply(ctx, config):
             ctx.on(event, callback)
@@ -118,13 +139,13 @@ class TestFiber:
         await sleep()
         assert fiber1.state == FiberState.FAILED
         assert fiber2.state == FiberState.ACTIVE
-        assert error.call_count == 1
+        # assert apply.call_count == 2
+        assert [str(m.args[0]) for m in logs.error] == ["component error"]
 
         root.emit(event)
         assert callback.call_count == 1
 
     async def test_failed_fiber_does_not_re_enter_on_dependency_refresh(self, root):
-        root.logger.error = mock()
         apply = mock(boom)
         dispose = root.provide("foo", 1)
         fiber = root.inject(["foo"], apply)
@@ -136,74 +157,99 @@ class TestFiber:
         assert apply.call_count == 1
         assert fiber.state == FiberState.FAILED
 
+    @pytest.mark.parametrize("value", thrown)
+    async def test_fails_with_the_value_thrown_by_a_component(self, root, value):
+        logs = capture_logs(root)
+
+        def component(ctx):
+            raise value
+
+        fiber = root.plugin(component)
+        error = await fiber.then(unreachable, lambda reason: reason)
+
+        assert error is value
+        assert fiber.state == FiberState.FAILED
+        assert len(logs.error) == 1
+        assert isinstance(logs.error[0].args[0], BaseException)
+
+    @pytest.mark.parametrize("value", thrown)
+    async def test_fails_with_the_value_thrown_by_an_update_listener(self, root, value):
+        logs = capture_logs(root)
+
+        def listener() -> None:
+            raise value
+
+        fiber = root.plugin(lambda ctx: ctx.on("internal/update", listener))
+        await fiber
+        await fiber.update({})
+        error = await fiber.then(unreachable, lambda reason: reason)
+
+        assert error is value
+        assert fiber.state == FiberState.FAILED
+        assert len(logs.error) == 1
+        assert isinstance(logs.error[0].args[0], BaseException)
+
     async def test_update_recovers_a_failed_fiber(self, root):
-        root.logger.error = mock()
         apply = mock(boom)
         root.provide("foo", 1)
         fiber = root.inject(["foo"], apply)
         await sleep()
         assert fiber.state == FiberState.FAILED
         apply.mock_implementation_once(lambda ctx, config: None)
-        await fiber.update(None)
+        fiber.update(None)
+        await fiber
         assert apply.call_count == 2
         assert fiber.state == FiberState.ACTIVE
 
     async def test_update_waits_for_asynchronous_recovery(self, root):
-        root.logger.error = mock()
-        gate: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        gate = Deferred()
 
-        def component(ctx, config: dict):
+        async def component(ctx, config: dict) -> None:
             if not config["fixed"]:
                 raise RuntimeError("boom")
-            return gate
+            await gate.promise
 
         fiber = root.use(component, {"fixed": False})
         with pytest.raises(RuntimeError, match="boom"):
-            await fiber.await_()
+            await fiber
 
         settled = mock()
-
-        async def task_body():
-            await fiber.update({"fixed": True})
-            settled()
-
-        task = asyncio.ensure_future(task_body())
+        fiber.update({"fixed": True})
+        task = fiber.then(settled)
         try:
             await sleep()
             assert settled.call_count == 0
         finally:
-            gate.set_result(None)
+            gate.resolve()
             await task
         assert fiber.state == FiberState.ACTIVE
 
     async def test_update_surfaces_a_failed_recovery_to_its_caller(self, root):
-        root.logger.error = mock()
-
         def component(ctx, config: dict):
             raise RuntimeError(config["message"])
 
         fiber = root.use(component, {"message": "initial failure"})
         with pytest.raises(RuntimeError, match="initial failure"):
-            await fiber.await_()
+            await fiber
 
+        fiber.update({"message": "retry failure"})
         with pytest.raises(RuntimeError, match="retry failure"):
-            await fiber.update({"message": "retry failure"})
+            await fiber
         assert fiber.state == FiberState.FAILED
 
     async def test_update_surfaces_a_failed_reload_to_its_caller(self, root):
-        root.logger.error = mock()
         apply = mock()
         fiber = root.use(apply)
         await fiber
         apply.mock_implementation_once(boom)
+        await fiber.update({})
         with pytest.raises(RuntimeError, match="boom"):
-            await fiber.update({})
+            await fiber
         assert fiber.state == FiberState.FAILED
 
     # the fiber reports the failure itself, so a caller that never asks for the
     # result must not be punished with an unhandled rejection
     async def test_update_does_not_leak_a_dropped_failure(self, root):
-        root.logger.error = mock()
         apply = mock()
         fiber = root.use(apply)
         await fiber
@@ -213,8 +259,7 @@ class TestFiber:
         assert fiber.state == FiberState.FAILED
 
     async def test_dispose_error(self, root):
-        error = mock()
-        root.logger.error = error
+        logs = capture_logs(root)
 
         def disposing():
             raise RuntimeError("test")
@@ -222,12 +267,31 @@ class TestFiber:
         dispose = mock(disposing)
         component = lambda ctx: dispose  # noqa: E731 - JS: `(ctx) => dispose`
 
-        fiber = await root.use(component)
+        fiber = root.use(component)
+        await fiber
         assert dispose.call_count == 0
         assert await fiber.dispose() is None
         await sleep()
         assert dispose.call_count == 1
-        assert error.call_count == 1
+        assert [str(m.args[0]) for m in logs.error] == ["test"]
+
+    @pytest.mark.parametrize("mode", ["sync", "async"])
+    async def test_completes_the_unload_when_the_dispose_option_fails(self, root, mode):
+        logs = capture_logs(root)
+
+        def dispose(*args) -> Any:
+            if mode == "sync":
+                raise RuntimeError("dispose")
+            failed = Deferred()
+            failed.reject(RuntimeError("dispose"))
+            return failed.promise
+
+        fiber = root.registry.use(lambda ctx: None, {}, FiberOptions(dispose=dispose))
+        await fiber
+        assert await fiber.dispose() is None
+        await sleep()
+        assert fiber.state == FiberState.DISPOSED
+        assert [str(m.args[0]) for m in logs.error] == ["dispose"]
 
     async def test_settles_a_pending_fiber_to_disposed_on_dispose(self, root):
         fiber = root.inject(["never-provided"], lambda ctx: None)
@@ -254,8 +318,6 @@ class TestFiber:
             off()
 
     async def test_settles_a_failed_fiber_to_disposed_on_dispose(self, root):
-        root.logger.error = mock()
-
         def component(ctx, config):
             raise RuntimeError("boom")
 
@@ -263,7 +325,7 @@ class TestFiber:
         transitions: list[tuple[FiberState, FiberState]] = []
 
         with pytest.raises(RuntimeError, match="boom"):
-            await fiber.await_()
+            await fiber
         assert fiber.state == FiberState.FAILED
 
         def listener(current, old_state) -> None:
@@ -281,12 +343,32 @@ class TestFiber:
             assert transitions == [
                 (FiberState.FAILED, FiberState.DISPOSED),
             ]
+            await fiber
         finally:
             off()
 
+    async def test_settles_a_fiber_disposed_while_its_failure_unloads(self, root):
+        release = Deferred()
+
+        async def component(ctx) -> None:
+            ctx.effect(lambda: lambda: release.promise)
+            raise RuntimeError("boom")
+
+        fiber = root.use(component)
+        await sleep()
+        assert fiber.state == FiberState.UNLOADING
+
+        # waits for the unload that the failure started
+        settled = fiber.then()
+        disposing = fiber.dispose()
+        release.resolve()
+        await disposing
+        assert fiber.state == FiberState.DISPOSED
+        await settled
+
     async def test_keeps_the_active_dispose_sequence_stable(self, root):
         fiber = root.use(lambda ctx: None)
-        await fiber.await_()
+        await fiber
 
         transitions: list[tuple[FiberState, FiberState]] = []
 
@@ -309,7 +391,7 @@ class TestFiber:
         finally:
             off()
 
-    async def test_update_config_on_wrapped_fiber(self, root):
+    async def test_update_config(self, root):
         callback = mock()
 
         fiber = root.use(callback, {"msg": "hello"})
@@ -327,17 +409,16 @@ class TestFiber:
         assert callback.call_count == 3
         assert callback.calls[2].args[1] == {"msg": "!!!"}
 
-    async def test_restart_wrapped_fiber(self, root):
+    async def test_restart_fiber(self, root):
         callback = mock()
         fiber = root.use(callback)
 
         await fiber
-        await fiber.restart()
+        fiber.restart()
+        await fiber
 
         assert callback.call_count == 2
         assert fiber.state == FiberState.ACTIVE
-        # JS: the reference `ctx.use()` returns has no own `state` or `inertia`; in Python it is the
-        # fiber itself, so there is nothing it could shadow.
 
     async def test_update_config_while_injected_service_reloads(self, root):
         applied: list[list] = []
@@ -361,16 +442,51 @@ class TestFiber:
         provider.update({"value": 2})
         consumer.update({"mode": "new"})
 
-        await asyncio.gather(provider.await_(), consumer.await_())
+        await promise_all(provider, consumer)
 
         assert applied == [
             [1, "old"],
             [2, "new"],
         ]
-        # JS compares `config` and `state` with those of `Object.getPrototypeOf(consumer)`, the
-        # fiber behind the reference that `ctx.use()` returns. In Python the reference is the fiber
-        # itself (PORTING.md, deviation 5), so there is nothing separate to compare with.
         assert consumer.state == FiberState.ACTIVE
+
+
+class Foo:
+    def __init__(self, ctx, config: dict) -> None:
+        self.ctx = ctx
+        self.config = config
+
+
+class TestAwaitFiber:
+    async def test_resolves_to_the_instance_of_an_active_class_component(self, root):
+        instance = await root.use(Foo, {"value": 1})
+        assert isinstance(instance, Foo)
+        assert instance.config == {"value": 1}
+
+    async def test_resolves_to_undefined_for_a_function_component(self, root):
+        assert await root.use(lambda ctx: None) is None
+        assert await root.use(SimpleNamespace(apply=lambda ctx: None)) is None
+
+    async def test_resolves_to_the_instance_of_the_current_execution(self, root):
+        fiber = root.use(Foo, {"value": 1})
+        first = await fiber
+        fiber.restart()
+        second = await fiber
+        assert isinstance(second, Foo)
+        assert second is not first
+
+    async def test_resolves_to_undefined_for_an_inactive_fiber(self, root):
+        class Consumer(Foo):
+            inject = ["foo"]
+
+        pending = root.use(Consumer, {"value": 1})
+        assert pending.state == FiberState.PENDING
+        assert await pending is None
+
+        disposed = root.use(Foo, {"value": 1})
+        await disposed
+        await disposed.dispose()
+        assert await disposed is None
 
 
 # config is resolved on every reload, so an invalid config can only be
@@ -389,7 +505,6 @@ class TestFiberConfigValidation:
     }
 
     async def test_fail_on_first_load(self, root):
-        root.logger.error = mock()
         apply = mock()
 
         fiber = root.use(SimpleNamespace(apply=apply, Config=self.Config), {"ok": False})
@@ -399,7 +514,6 @@ class TestFiberConfigValidation:
         assert fiber.state == FiberState.FAILED
 
     async def test_keep_a_running_component_on_update(self, root):
-        root.logger.error = mock()
         apply = mock()
 
         fiber = root.use(SimpleNamespace(apply=apply, Config=self.Config), {"ok": True})
@@ -407,7 +521,7 @@ class TestFiberConfigValidation:
         assert apply.call_count == 1
 
         with pytest.raises(ValidationError, match="invalid config"):
-            fiber.update({"ok": False})
+            await fiber.update({"ok": False})
         await sleep()
 
         assert apply.call_count == 1
@@ -455,7 +569,8 @@ class TestFiberConfigValidation:
             applied.append(config)
             ctx.on("internal/update", lambda fiber, config: received.append(config))
 
-        fiber = await root.use(SimpleNamespace(Config=self.Config, apply=apply), {"ok": True})
+        fiber = root.use(SimpleNamespace(Config=self.Config, apply=apply), {"ok": True})
+        await fiber
 
         source = {"ok": True, "extra": 1}
         await fiber.update(source)
@@ -463,7 +578,8 @@ class TestFiberConfigValidation:
         assert len(applied) == 1
         assert fiber.config is source
 
-        await fiber.restart()
+        fiber.restart()
+        await fiber
         assert applied == [
             {"ok": True, "resolved": True},
             {"ok": True, "extra": 1, "resolved": True},
@@ -472,8 +588,10 @@ class TestFiberConfigValidation:
 
 class TestFiberLeak:
     async def test_leaves_a_disposer_to_the_fiber_that_takes_it_over(self, root):
-        source = await root.use(lambda ctx: None)
-        target = await root.use(lambda ctx: None)
+        source = root.use(lambda ctx: None)
+        await source
+        target = root.use(lambda ctx: None)
+        await target
         dispose = mock()
         child = source.ctx.effect(lambda: dispose)
         assert source.leak(child) is True
@@ -485,8 +603,10 @@ class TestFiberLeak:
         assert dispose.call_count == 1
 
     async def test_does_not_leak_a_disposer_of_another_fiber(self, root):
-        source = await root.use(lambda ctx: None)
-        other = await root.use(lambda ctx: None)
+        source = root.use(lambda ctx: None)
+        await source
+        other = root.use(lambda ctx: None)
+        await other
         dispose = mock()
         child = source.ctx.effect(lambda: dispose)
         assert other.leak(child) is False
