@@ -4,13 +4,35 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from typing import Any
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from cordis import Context, EventOptions
+from cordis import (
+    Context,
+    EffectMetadata,
+    EventEmitter,
+    EventEmitterOptions,
+    EventOptions,
+    Fiber,
+    FiberError,
+    Service,
+)
 
-from .utils import Filter, Session, Symbol, Unhandled, capture_logs, event, mock, sleep
+from .utils import (
+    EventService,
+    Filter,
+    Session,
+    Symbol,
+    Unhandled,
+    capture_errors,
+    event,
+    mock,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 async def wait(value):
@@ -22,222 +44,349 @@ async def wait(value):
 
 
 NEXT_TWICE = r"next\(\) called multiple times"
+FAILED = 'one or more listeners of event "custom-event" failed'
 
 
-def raising(*args):
+@pytest.fixture
+async def events() -> Context:
+    """JS: `setup()`: a root context with the test service ``ctx.events`` loaded."""
+    root = Context()
+    await root.use(EventService)
+    return root
+
+
+class Ticker(Service):
+    """A service hosting an emitter of its own, of which `on` is mixed in (JS: `Ticker`)."""
+
+    def __init__(self, ctx: Context, options: EventEmitterOptions | None = None) -> None:
+        super().__init__(ctx, "ticker")
+        self.items: list[int] = []
+        self.events = EventEmitter(ctx, options)
+
+    def tick(self, value: int) -> None:
+        self.events.emit("tick", value)
+
+    def create(self) -> Plain:
+        return Plain(self.ctx)
+
+    if TYPE_CHECKING:
+        # JS: `interface Ticker extends Pick<EventEmitter<TickEvents>, 'on'> {}`: the methods
+        # `EventEmitter.mixin()` defines below
+        on: Callable[..., Any]
+
+
+EventEmitter.mixin(Ticker, "events", ["on"])
+
+
+class Plain:
+    """A host without tracker: an object holding an emitter (JS: `Plain`)."""
+
+    def __init__(self, ctx: Context, options: EventEmitterOptions | None = None) -> None:
+        self.events = EventEmitter(ctx, options)
+
+    def tick(self, value: int) -> None:
+        self.events.emit("tick", value)
+
+    if TYPE_CHECKING:
+        # JS: `interface Plain extends Pick<EventEmitter<TickEvents>, 'on' | 'once'> {}`
+        on: Callable[..., Any]
+        once: Callable[..., Any]
+
+
+EventEmitter.mixin(Plain, "events", ["on", "once"])
+
+
+def get_contexts(events: Any, name: Any) -> list[Context]:
+    """The contexts of the listeners of `name`, as passed to `Context.filter`."""
+
+    def flt(ctx: Context) -> bool:
+        contexts.append(ctx)
+        return False
+
+    contexts: list[Context] = []
+    events.emit(SimpleNamespace(filter=flt), name)
+    return contexts
+
+
+async def expect_owner(events: Any, name: Any, caller: Context) -> None:
+    """The listener of `name` belongs to `caller`, and is removed when the fiber of `caller`
+    unloads."""
+    contexts = get_contexts(events, name)
+    assert len(contexts) == 1
+    assert contexts[0] is caller
+    await caller.fiber.dispose()
+    assert len(get_contexts(events, name)) == 0
+
+
+def raising(*args) -> None:
     raise RuntimeError("test")
 
 
 class TestEvents:
-    def test_deprecated_dispatch_returns_bound_callbacks_that_respect_later_removal(self, root):
-        name = Symbol("legacy")
-        target = {}
-
-        def implementation(this, value):
-            assert this is target
-            return value
-
-        callback = mock(implementation)
-        dispose = root.on(name, callback)
-        (invoke,) = root.events.dispatch("bail", [target, name])
-
-        assert invoke("value") == "value"
-        dispose()
-        assert invoke("removed") is None
-        assert callback.call_count == 1
-
-    def test_deprecated_waterfall_dispatch_continues_past_a_removed_callback(self, root):
-        name = Symbol("legacy waterfall")
-        callback = mock()
-        dispose = root.on(name, callback)
-        (invoke,) = root.events.dispatch("waterfall", [name])
-        next = mock(lambda: "continued")
-
-        dispose()
-        assert invoke("value", next) == "continued"
-        assert callback.call_count == 0
-        assert next.call_count == 1
-
-    async def test_supports_symbol_event_names_across_dispatch_modes(self, root):
-        event = Symbol("event")
+    async def test_supports_symbol_event_names_across_dispatch_modes(self, events: Context):
+        sym = Symbol("event")
+        emitter = EventEmitter(events)
         callback = mock(lambda value: value)
-        dispose = root.on(event, callback)
+        dispose = emitter.on(sym, callback)
 
-        root.emit(event, 1)
-        assert root.bail(event, 2) == 2
-        assert await root.serial(event, 3) == 3
-        await root.parallel(event, 4)
+        emitter.emit(sym, 1)
+        assert emitter.bail(sym, 2) == 2
+        assert await emitter.bail_async(sym, 3) == 3
+        await emitter.emit_async(sym, 4)
         assert [call.args[0] for call in callback.calls] == [1, 2, 3, 4]
 
         dispose()
-        root.emit(event, 5)
+        emitter.emit(sym, 5)
         assert callback.call_count == 4
 
-    def test_supports_symbol_event_names_with_ctx_once(self, root):
-        event = Symbol("once")
+    async def test_forwards_deprecated_dispatch_methods_to_their_replacements(
+        self, events: Context
+    ):
+        emitter = EventEmitter(events)
+        callback = mock(lambda value: value)
+        emitter.on("test/value", callback)
+        emitter.on("test/cascade", lambda value, next: value + next())
+
+        await emitter.parallel("test/value", 1)  # ty: ignore[deprecated]
+        assert await emitter.serial("test/value", 2) == 2  # ty: ignore[deprecated]
+        assert emitter.waterfall("test/cascade", 1, lambda: 2) == 3  # ty: ignore[deprecated]
+        assert [call.args[0] for call in callback.calls] == [1, 2]
+
+    async def test_forwards_deprecated_event_methods_of_the_context_to_the_global_events(
+        self, root: Context
+    ):
         callback = mock()
-        root.once(event, callback)
+        once = mock()
+
+        def component(ctx: Context) -> None:
+            ctx.on(event, callback)
+            ctx.once(event, once)
+            ctx.on("test/value", lambda value: value)
+            ctx.on("test/cascade", lambda value, next: value + next())
+
+        fiber = root.plugin(component)
+        await fiber
 
         root.emit(event)
+        await root.parallel(event)
+        assert callback.call_count == 2
+        assert once.call_count == 1
+        assert root.bail("test/value", 3) == 3
+        assert await root.serial("test/value", 4) == 4
+        assert root.waterfall("test/cascade", 1, lambda: 2) == 3
+
+        # the listeners belong to the component that registers them
+        await fiber.dispose()
         root.emit(event)
+        assert callback.call_count == 2
+
+    async def test_supports_symbol_event_names_with_once(self, events: Context):
+        sym = Symbol("once")
+        emitter = EventEmitter(events)
+        callback = mock()
+        emitter.once(sym, callback)
+
+        emitter.emit(sym)
+        emitter.emit(sym)
         assert callback.call_count == 1
 
-    def test_treats_prototype_property_names_as_ordinary_events(self, root):
-
+    async def test_treats_prototype_property_names_as_ordinary_events(self, events: Context):
         # dispatching an unregistered name must not reach `Object.prototype`
-        root.emit("toString")
+        events.events.emit("toString")
 
         for name in ("__proto__", "toString", "constructor"):
             callback = mock()
-            dispose = root.on(name, callback)
+            dispose = events.events.on(name, callback)
 
-            root.emit(name)
+            events.events.emit(name)
             assert callback.call_count == 1, name
             dispose()
-            root.emit(name)
+            events.events.emit(name)
             assert callback.call_count == 1, name
-            assert name not in root.events._hooks, name
+            assert name not in events.events._events._hooks, name
 
-    def test_removes_empty_event_buckets_after_disposal(self, root):
-        event = Symbol("temporary")
-        first = root.on(event, lambda: None)
-        second = root.on(event, lambda: None)
+    async def test_registers_a_listener_as_an_effect_labeled_with_the_event_name(
+        self, events: Context
+    ):
+        events.events.on(event, lambda: None)
+        assert EffectMetadata(label='ctx.on("custom-event")', children=[]) in (
+            events.fiber.get_effects()
+        )
+
+    async def test_rejects_listeners_of_a_fiber_that_is_not_live(self, events: Context):
+        # the service as accessed by the component
+        captured: list = []
+
+        fiber = events.inject(["events"], lambda ctx: captured.append(ctx.events))
+        await fiber
+        await fiber.dispose()
+        with pytest.raises(FiberError) as info:
+            captured[0].on(event, lambda: None)
+        assert info.value.code == FiberError.Code.NOT_LIVE
+        assert len(get_contexts(events.events, event)) == 0
+
+    async def test_removes_empty_event_buckets_after_disposal(self, events: Context):
+        first = events.events.on(event, lambda: None)
+        second = events.events.on(event, lambda: None)
 
         first()
-        assert event in root.events._hooks
+        assert event in events.events._events._hooks
         second()
-        assert event not in root.events._hooks
+        assert event not in events.events._events._hooks
 
-    async def test_ctx_on(self, root):
+    async def test_on(self, events: Context):
         callback = mock()
-        dispose = root.on(event, callback)
-        root.emit(event)
+        dispose = events.events.on(event, callback)
+        events.events.emit(event)
         assert callback.call_count == 1
-        root.emit(event)
+        events.events.emit(event)
         assert callback.call_count == 2
         dispose()
-        root.emit(event)
+        events.events.emit(event)
         assert callback.call_count == 2
 
-    async def test_ctx_once(self, root):
+    async def test_on_inserts_prepended_listeners_first(self, events: Context):
+        order: list[str] = []
+
+        def listen(name: str, prepend: bool | None = None):
+            return events.events.on(
+                event, lambda: order.append(name), EventOptions(prepend=prepend)
+            )
+
+        listen("a")
+        dispose = listen("b", True)
+        listen("c")
+        listen("d", True)
+
+        events.events.emit(event)
+        assert order == ["d", "b", "a", "c"]
+        order.clear()
+        dispose()
+        events.events.emit(event)
+        assert order == ["d", "a", "c"]
+
+    async def test_once(self, events: Context):
         callback = mock()
-        dispose = root.once(event, callback)
-        root.emit(event)
+        dispose = events.events.once(event, callback)
+        events.events.emit(event)
         assert callback.call_count == 1
-        root.emit(event)
+        events.events.emit(event)
         assert callback.call_count == 1
         dispose()
-        root.emit(event)
+        events.events.emit(event)
         assert callback.call_count == 1
 
-    def test_ctx_once_runs_once_when_an_earlier_listener_emits_recursively(self, root):
+    async def test_once_runs_once_when_an_earlier_listener_emits_recursively(self, events: Context):
         nested = False
 
-        def listener():
+        def listener() -> None:
             nonlocal nested
             if nested:
                 return
             nested = True
-            root.emit(event)
+            events.events.emit(event)
 
-        root.on(event, listener)
+        events.events.on(event, listener)
         callback = mock()
-        root.once(event, callback)
+        events.events.once(event, callback)
 
-        root.emit(event)
+        events.events.emit(event)
         assert callback.call_count == 1
 
-    async def test_ctx_once_runs_once_across_concurrent_serial_dispatches(self, root):
+    async def test_once_runs_once_across_concurrent_bail_async_dispatches(self, events: Context):
         barrier: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        root.on(event, lambda: barrier)
+        events.events.on(event, lambda: barrier)
         callback = mock()
-        root.once(event, callback)
+        events.events.once(event, callback)
 
-        first = root.serial(event)
-        second = root.serial(event)
+        first = events.events.bail_async(event)
+        second = events.events.bail_async(event)
         barrier.set_result(None)
         await asyncio.gather(first, second)
         assert callback.call_count == 1
 
-    @pytest.mark.parametrize("mode", ["emit", "parallel", "serial", "bail"])
-    async def test_skips_listeners_removed_during_dispatch(self, root, mode):
+    @pytest.mark.parametrize("mode", ["emit", "emit_async", "bail", "bail_async"])
+    async def test_skips_listeners_removed_during_dispatch(self, events: Context, mode):
         disposers: list = []
 
         def remover():
             disposers[0]()
 
-        root.on(event, remover)
+        events.events.on(event, remover)
         removed = mock()
-        disposers.append(root.on(event, removed))
+        disposers.append(events.events.on(event, removed))
         remaining = mock()
-        root.on(event, remaining)
+        events.events.on(event, remaining)
 
-        await wait(getattr(root, mode)(event))
+        await wait(getattr(events.events, mode)(event))
         assert removed.call_count == 0
         assert remaining.call_count == 1
 
-    @pytest.mark.parametrize("mode", ["emit", "parallel", "serial", "bail"])
-    async def test_defers_added_listeners_until_the_next_dispatch(self, root, mode):
+    @pytest.mark.parametrize("mode", ["emit", "emit_async", "bail", "bail_async"])
+    async def test_defers_added_listeners_until_the_next_dispatch(self, events: Context, mode):
         added = mock()
 
         def adder():
-            root.on(event, added)
+            events.events.on(event, added)
 
-        root.on(event, adder)
+        events.events.on(event, adder)
 
-        await wait(getattr(root, mode)(event))
+        await wait(getattr(events.events, mode)(event))
         assert added.call_count == 0
-        await wait(getattr(root, mode)(event))
+        await wait(getattr(events.events, mode)(event))
         assert added.call_count == 1
 
-    async def test_skips_a_listener_disposed_by_an_earlier_component_during_dispatch(self, root):
+    async def test_skips_a_listener_disposed_by_an_earlier_component_during_dispatch(
+        self, events: Context
+    ):
+        child: Fiber
 
         async def listener():
             await child.dispose()
 
-        root.on(event, listener)
+        events.events.on(event, listener)
         removed = mock()
-        child = root.use(lambda ctx: ctx.on(event, removed))
+        child = events.inject(["events"], lambda ctx: ctx.events.on(event, removed))
         await child
 
-        await root.serial(event)
+        await events.events.bail_async(event)
         assert removed.call_count == 0
 
-    def test_waterfall_continues_past_a_removed_listener(self, root):
+    async def test_cascade_continues_past_a_removed_listener(self, events: Context):
         disposers: list = []
 
         def first(value, next):
             disposers[0]()
             return value + next()
 
-        root.on("test/waterfall", first)
+        events.events.on("test/cascade", first)
         removed = mock(lambda value, next: value + next())
-        disposers.append(root.on("test/waterfall", removed))
+        disposers.append(events.events.on("test/cascade", removed))
         remaining = mock(lambda value, next: value + next())
-        root.on("test/waterfall", remaining)
+        events.events.on("test/cascade", remaining)
         terminal = mock(lambda: 2)
 
-        assert root.waterfall("test/waterfall", 1, terminal) == 4
+        assert events.events.cascade("test/cascade", 1, terminal) == 4
         assert removed.call_count == 0
         assert remaining.call_count == 1
         assert terminal.call_count == 1
 
-    def test_waterfall_defers_added_listeners_until_the_next_dispatch(self, root):
+    async def test_cascade_defers_added_listeners_until_the_next_dispatch(self, events: Context):
         added = mock(lambda value, next: value + next())
 
         def listener(value, next):
-            root.on("test/waterfall", added)
+            events.events.on("test/cascade", added)
             return next()
 
-        root.on("test/waterfall", listener)
+        events.events.on("test/cascade", listener)
 
-        assert root.waterfall("test/waterfall", 1, lambda: 2) == 2
+        assert events.events.cascade("test/cascade", 1, lambda: 2) == 2
         assert added.call_count == 0
-        assert root.waterfall("test/waterfall", 1, lambda: 2) == 3
+        assert events.events.cascade("test/cascade", 1, lambda: 2) == 3
         assert added.call_count == 1
 
-    def test_waterfall_continues_after_a_recursive_dispatch_has_consumed_a_once_listener(
-        self, root
+    async def test_cascade_continues_after_a_recursive_dispatch_has_consumed_a_once_listener(
+        self, events: Context
     ):
         nested = False
 
@@ -245,57 +394,27 @@ class TestEvents:
             nonlocal nested
             if not nested:
                 nested = True
-                root.waterfall("test/waterfall", value, lambda: 2)
+                events.events.cascade("test/cascade", value, lambda: 2)
             return next()
 
-        root.on("test/waterfall", listener)
+        events.events.on("test/cascade", listener)
         once = mock(lambda value, next: value + next())
-        root.once("test/waterfall", once)
-        root.on("test/waterfall", lambda value, next: value + next())
+        events.events.once("test/cascade", once)
+        events.events.on("test/cascade", lambda value, next: value + next())
 
-        assert root.waterfall("test/waterfall", 1, lambda: 2) == 3
+        assert events.events.cascade("test/cascade", 1, lambda: 2) == 3
         assert once.call_count == 1
 
-    async def test_internal_update_continues_past_a_removed_fiber_listener(self, root):
-        removed = mock()
-        remaining = mock()
-        loaded: list[int] = []
-        disposers: list = []
-
-        def component(ctx: Context, config: dict) -> None:
-            loaded.append(config["n"])
-
-            def self_removing(fiber, config, next):
-                disposers[0]()
-                return next()
-
-            def call(target):
-                return lambda fiber, config, next: (target(), next())[1]
-
-            ctx.on("internal/update", self_removing)
-            disposers.append(ctx.on("internal/update", call(removed)))
-            ctx.on("internal/update", call(remaining))
-
-        child = root.use(component, {"n": 0})
-        await child
-
-        await child.update({"n": 1})
-
-        await child
-        assert removed.call_count == 0
-        assert remaining.call_count == 1
-        assert loaded == [0, 1]
-
-    async def test_ctx_parallel(self, root):
-        await root.parallel(event)
+    async def test_emit_async(self, events: Context):
+        await events.events.emit_async(event)
         callback = mock()
-        root.extend(Filter(True)).on(event, callback)
+        events.extend(Filter(True)).events.on(event, callback)
 
-        await root.parallel(event)
+        await events.events.emit_async(event)
         assert callback.call_count == 1
-        await root.parallel(Session(False), event)
+        await events.events.emit_async(Session(False), event)
         assert callback.call_count == 1
-        await root.parallel(Session(True), event)
+        await events.events.emit_async(Session(True), event)
         assert callback.call_count == 2
 
         # a rejecting listener must not short-circuit the others
@@ -307,318 +426,464 @@ class TestEvents:
             settled = True
             raise RuntimeError("async")
 
-        def failing(*args):
-            raise RuntimeError("test")
-
-        dispose = root.on(event, rejecting)
-        callback.mock_implementation(failing)
+        dispose = events.events.on(event, rejecting)
+        callback.mock_implementation(raising)
         with pytest.raises(ExceptionGroup) as info:
-            await root.parallel(event)
+            await events.events.emit_async(event)
         error = info.value
-        assert error.args[0] == 'one or more listeners of event "custom-event" failed'
+        assert error.args[0] == FAILED
         assert sorted(str(reason) for reason in error.exceptions) == ["async", "test"]
         assert settled is True
         dispose()
 
-    async def test_ctx_parallel_labels_symbol_events(self, root):
-        event = Symbol("parallel")
-        root.on(event, raising)
+    async def test_emit_async_labels_symbol_events(self, events: Context):
+        sym = Symbol("emitAsync")
+        emitter = EventEmitter(events)
+        emitter.on(sym, raising)
         with pytest.raises(ExceptionGroup) as info:
-            await root.parallel(event)
-        assert info.value.args[0] == "one or more listeners of event Symbol(parallel) failed"
+            await emitter.emit_async(sym)
+        assert info.value.args[0] == "one or more listeners of event Symbol(emitAsync) failed"
 
-    async def test_ctx_emit(self, root):
-        root.emit(event)
+    async def test_emit(self, events: Context):
+        events.events.emit(event)
         callback = mock()
-        root.extend(Filter(True)).on(event, callback)
+        events.extend(Filter(True)).events.on(event, callback)
 
-        root.emit(event)
+        events.events.emit(event)
         assert callback.call_count == 1
-        root.emit(Session(False), event)
+        events.events.emit(Session(False), event)
         assert callback.call_count == 1
-        root.emit(Session(True), event)
+        events.events.emit(Session(True), event)
         assert callback.call_count == 2
 
         callback.mock_implementation(raising)
         with pytest.raises(ExceptionGroup):
-            root.emit(event)
+            events.events.emit(event)
 
-    def test_ctx_emit_runs_every_listener_and_throws_synchronous_errors_together(self, root):
+    async def test_emit_runs_every_listener_and_throws_synchronous_errors_together(
+        self, events: Context
+    ):
         callback = mock()
 
-        def failing(message: str):
+        def fail(message: str):
             def listener() -> None:
                 raise RuntimeError(message)
 
             return listener
 
-        root.on(event, failing("foo"))
-        root.on(event, callback)
-        root.on(event, failing("bar"))
-        with pytest.raises(ExceptionGroup) as info:
-            root.emit(event)
-        error = info.value
-        assert error.args[0] == 'one or more listeners of event "custom-event" failed'
+        events.events.on(event, fail("foo"))
+        events.events.on(event, callback)
+        events.events.on(event, fail("bar"))
+        error: Any = None
+        try:
+            events.events.emit(event)
+        except ExceptionGroup as e:
+            error = e
+        assert isinstance(error, ExceptionGroup)
+        assert error.args[0] == FAILED
         assert [str(reason) for reason in error.exceptions] == ["foo", "bar"]
         assert callback.call_count == 1
 
-    async def test_ctx_emit_logs_asynchronous_errors_of_listeners(self, root):
-        logs = capture_logs(root)
+    async def test_emit_reports_asynchronous_errors_of_listeners(self, events: Context):
+        errors = capture_errors(events)
         reason = RuntimeError("async")
 
-        def component(ctx: Context) -> None:
-            async def listener() -> None:
-                raise reason
+        async def listener() -> None:
+            raise reason
 
-            ctx.on(event, listener)
-
-        fiber = root.plugin(component)
+        fiber = events.inject(["events"], lambda ctx: ctx.events.on(event, listener))
         await fiber
         unhandled = Unhandled()
         try:
-            root.emit(event)
-            await sleep()
+            events.events.emit(event)  # does not throw
+            await asyncio.sleep(0)
+            assert [e.error for e in errors] == [reason]
+            assert errors[0].fiber is fiber
             unhandled.collect()
-            assert [message.args[0] for message in logs.error] == [reason]
-            # JS: `logs.error[0].fiber?.deref()`
-            reference = logs.error[0].fiber
-            assert reference is not None
-            assert reference() is fiber
-            assert unhandled.calls == []
+            assert len(unhandled.calls) == 0
         finally:
             unhandled.off()
 
-    async def test_ctx_serial(self, root):
-        await root.serial(event)
-        callback = mock()
-        root.extend(Filter(True)).on(event, callback)
+    async def test_drops_errors_of_the_listeners_of_the_error_event(self, events: Context):
+        def fail(message: str):
+            def listener(*args) -> None:
+                raise RuntimeError(message)
 
-        await root.serial(event)
+            return listener
+
+        async def fail_async(*args) -> None:
+            raise RuntimeError("async")
+
+        events._components.on("error", fail("sync"))
+        events._components.on("error", fail_async)
+        errors = capture_errors(events)
+        reason = RuntimeError("listener")
+
+        async def listener() -> None:
+            raise reason
+
+        events.events.on(event, listener)
+        unhandled = Unhandled()
+        try:
+            events.events.emit(event)
+            await asyncio.sleep(0)
+            assert [e.error for e in errors] == [reason]
+            unhandled.collect()
+            assert len(unhandled.calls) == 0
+        finally:
+            unhandled.off()
+
+    async def test_bail_async(self, events: Context):
+        events.events.bail_async(event)
+        callback = mock()
+        events.extend(Filter(True)).events.on(event, callback)
+
+        events.events.bail_async(event)
         assert callback.call_count == 1
-        await root.serial(Session(False), event)
+        events.events.bail_async(Session(False), event)
         assert callback.call_count == 1
-        await root.serial(Session(True), event)
+        events.events.bail_async(Session(True), event)
         assert callback.call_count == 2
 
         last = mock(lambda: "last")
-        root.on(event, last)
+        events.events.on(event, last)
         callback.mock_implementation(lambda: None)
-        assert await root.serial(event) == "last"
+        assert await events.events.bail_async(event) == "last"
         callback.mock_implementation(lambda: False)
-        assert await root.serial(event) is False
+        assert await events.events.bail_async(event) is False
         assert last.call_count == 1
 
-        def failing(*args):
+        def fail() -> None:
             raise RuntimeError("message")
 
-        callback.mock_implementation(failing)
+        callback.mock_implementation(fail)
         with pytest.raises(RuntimeError, match="message"):
-            await root.serial(event)
+            await events.events.bail_async(event)
 
-    async def test_ctx_bail(self, root):
-        root.bail(event)
+    async def test_bail(self, events: Context):
+        events.events.bail(event)
         callback = mock()
-        root.extend(Filter(True)).on(event, callback)
+        events.extend(Filter(True)).events.on(event, callback)
 
-        root.bail(event)
+        events.events.bail(event)
         assert callback.call_count == 1
-        root.bail(Session(False), event)
+        events.events.bail(Session(False), event)
         assert callback.call_count == 1
-        root.bail(Session(True), event)
+        events.events.bail(Session(True), event)
         assert callback.call_count == 2
 
         last = mock(lambda: "last")
-        root.on(event, last)
+        events.events.on(event, last)
         callback.mock_implementation(lambda: None)
-        assert root.bail(event) == "last"
+        assert events.events.bail(event) == "last"
         callback.mock_implementation(lambda: False)
-        assert root.bail(event) is False
+        assert events.events.bail(event) is False
         assert last.call_count == 1
 
-        def failing(*args):
+        def fail() -> None:
             raise RuntimeError("message")
 
-        callback.mock_implementation(failing)
+        callback.mock_implementation(fail)
         with pytest.raises(RuntimeError, match="message"):
-            root.bail(event)
+            events.events.bail(event)
 
-    async def test_ctx_waterfall(self, root):
+    async def test_cascade(self, events: Context):
         cb1 = mock(lambda value, next: value + next())
-        root.on("test/waterfall", cb1)
+        events.events.on("test/cascade", cb1)
         cb2 = mock(lambda value, next: value + next())
-        root.on("test/waterfall", cb2)
+        events.events.on("test/cascade", cb2)
 
-        assert root.waterfall("test/waterfall", 1, lambda: 2) == 4
+        assert events.events.cascade("test/cascade", 1, lambda: 2) == 4
         assert cb1.call_count == 1
         assert cb2.call_count == 1
         cb1.reset_mock()
         cb2.reset_mock()
 
         cb3 = mock(lambda value, next: value)
-        root.on("test/waterfall", cb3)
+        events.events.on("test/cascade", cb3)
         cb4 = mock(lambda value, next: value + next())
-        root.on("test/waterfall", cb4)
-        assert root.waterfall("test/waterfall", 1, lambda: 2) == 3
+        events.events.on("test/cascade", cb4)
+        assert events.events.cascade("test/cascade", 1, lambda: 2) == 3
         assert cb1.call_count == 1
         assert cb2.call_count == 1
         assert cb3.call_count == 1
         assert cb4.call_count == 0
 
-    def test_ctx_waterfall_rejects_duplicate_next(self, root):
+    async def test_cascade_rejects_duplicate_next(self, events: Context):
         terminal = mock(lambda: 2)
 
-        def implementation(value, next):
+        def twice(value, next):
             next()
             return next()
 
-        callback = mock(implementation)
-        root.on("test/waterfall", callback)
+        callback = mock(twice)
+        events.events.on("test/cascade", callback)
 
         with pytest.raises(RuntimeError, match=NEXT_TWICE):
-            root.waterfall("test/waterfall", 1, terminal)
+            events.events.cascade("test/cascade", 1, terminal)
         assert callback.call_count == 1
         assert terminal.call_count == 1
 
-    def test_ctx_waterfall_rejects_continuations_from_outer_frames(self, root):
+    async def test_cascade_rejects_continuations_from_outer_frames(self, events: Context):
         calls: list[str] = []
-        outer_next: Any = None
+        outer_next: list = []
 
         def first(value, next):
-            nonlocal outer_next
-            outer_next = next
+            outer_next.append(next)
             calls.append("first")
             return next()
-
-        root.on("test/waterfall", first)
 
         def second(value, next):
             calls.append("second")
             return next()
 
-        root.on("test/waterfall", second)
+        events.events.on("test/cascade", first)
+        events.events.on("test/cascade", second)
 
         def terminal():
             calls.append("terminal")
-            return outer_next()
+            return outer_next[0]()
 
         with pytest.raises(RuntimeError, match=NEXT_TWICE):
-            root.waterfall("test/waterfall", 1, terminal)
+            events.events.cascade("test/cascade", 1, terminal)
         assert calls == ["first", "second", "terminal"]
 
-    async def test_ctx_waterfall_rejects_duplicate_next_after_awaiting(self, root):
+    async def test_cascade_rejects_duplicate_next_after_awaiting(self, events: Context):
         terminal = mock(lambda: 2)
 
-        async def callback(value, next):
+        async def listener(value, next):
             result = await wait(next())
             with pytest.raises(RuntimeError, match=NEXT_TWICE):
                 next()
             return value + result
 
-        root.on("test/async-waterfall", callback)
+        events.events.on("test/async-cascade", listener)
 
-        assert await root.waterfall("test/async-waterfall", 1, terminal) == 3
+        assert await events.events.cascade("test/async-cascade", 1, terminal) == 3
         assert terminal.call_count == 1
 
-    async def test_ctx_waterfall_supports_nested_async_calls(self, root):
+    async def test_cascade_supports_nested_async_calls(self, events: Context):
         terminal = mock(lambda: 2)
-        values: list[int] = []
 
-        async def callback(value, next):
-            values.append(value)
+        async def nested(value, next):
             result = await wait(next())
             if value == 1:
-                return result + await root.waterfall("test/async-waterfall", 2, terminal)
+                return result + await events.events.cascade("test/async-cascade", 2, terminal)
             return result
 
-        root.on("test/async-waterfall", callback)
+        callback = mock(nested)
+        events.events.on("test/async-cascade", callback)
 
-        assert await root.waterfall("test/async-waterfall", 1, terminal) == 4
-        assert len(values) == 2
+        assert await events.events.cascade("test/async-cascade", 1, terminal) == 4
+        assert callback.call_count == 2
         assert terminal.call_count == 2
 
 
-class TestInternalUpdate:
-    def recording(self, calls: list):
-        return lambda fiber, config, next: (calls.append(config["n"]), next())[1]
+class TestEventEmitter:
+    class TestMixin:
+        async def test_defines_only_the_given_methods_on_the_prototype(self):
+            root = Context()
+            await root.use(Ticker)
+            assert callable(root.ticker.on)
+            assert not hasattr(root.ticker, "once")
+            assert not hasattr(root.ticker, "emit")
 
-    async def test_does_not_accumulate_across_reloads(self, root):
-        calls: list[int] = []
+        def test_rejects_a_method_that_the_prototype_already_defines(self):
+            class Host:
+                def on(self) -> None: ...
 
-        def component(ctx: Context, config: dict) -> None:
-            ctx.on("internal/update", self.recording(calls))
+            with pytest.raises(RuntimeError):
+                EventEmitter.mixin(Host, "events", ["on"])
 
-        fiber = root.use(component, {"n": 0})
+    class TestOwnerContext:
+        async def test_is_the_accessing_context_through_a_mixin_method_of_a_service_host(self):
+            root = Context()
+            await root.use(Ticker)
+            callers: list[Context] = []
 
-        await fiber
-        await fiber.update({"n": 1})
-        await fiber
-        await fiber.update({"n": 2})
-        await fiber
-        await fiber.update({"n": 3})
-        await fiber
-        assert calls == [1, 2, 3]
+            def component(ctx: Context) -> None:
+                callers.append(ctx)
+                ctx.ticker.on("tick", lambda: None)
 
-    async def test_can_be_disposed_explicitly(self, root):
-        calls: list[int] = []
-        disposers: list = []
+            await root.inject(["ticker"], component)
+            await expect_owner(root.ticker.events, "tick", callers[0])
 
-        def component(ctx: Context, config: dict) -> None:
-            disposers.append(ctx.on("internal/update", self.recording(calls)))
+        async def test_is_the_accessing_context_through_a_mixin_method_of_a_host_without_shadow(
+            self,
+        ):
+            root = Context()
+            callers: list[Context] = []
 
-        fiber = root.use(component, {"n": 0})
+            def component(ctx: Context) -> None:
+                callers.append(ctx)
+                ctx._components.on("status", lambda: None)
 
-        await fiber
-        disposers[0]()
-        await fiber.update({"n": 1})
-        assert calls == []
+            await root.use(component)
+            await expect_owner(root._components._events, "status", callers[0])
 
-    async def test_runs_prepended_listeners_first(self, root):
-        order: list[str] = []
-        disposer: Any = None
+        async def test_is_the_accessing_context_through_the_emitter_held_as_a_field_of_a_service_host(  # noqa: E501
+            self,
+        ):
+            root = Context()
+            await root.use(Ticker)
+            callers: list[Context] = []
 
-        def component(ctx: Context, config: dict) -> None:
-            nonlocal disposer
+            def component(ctx: Context) -> None:
+                callers.append(ctx)
+                ctx.ticker.events.on("tick", lambda: None)
 
-            def listen(name: str, prepend: bool | None = None):
-                return ctx.on(
-                    "internal/update",
-                    lambda fiber, config, next: (order.append(name), next())[1],
-                    EventOptions(prepend=prepend),
-                )
+            await root.inject(["ticker"], component)
+            await expect_owner(root.ticker.events, "tick", callers[0])
 
-            listen("a")
-            # reassigned on every load, so that it always refers to the listener in place
-            disposer = listen("b", True)
-            listen("c")
-            listen("d", True)
+        async def test_is_the_constructing_context_for_a_host_without_tracker(self):
+            root = Context()
+            callers: list[Context] = []
+            plains: list[Plain] = []
 
-        fiber = root.use(component, {"n": 0})
+            def component(ctx: Context) -> None:
+                callers.append(ctx)
+                plains.append(Plain(ctx))
 
-        await fiber
-        await fiber.update({"n": 1})
-        await fiber
-        assert order == ["d", "b", "a", "c"]
+            await root.use(component)
+            plains[0].on("tick", lambda: None)
+            await expect_owner(plains[0].events, "tick", callers[0])
 
-        order.clear()
-        disposer()
-        await fiber.update({"n": 2})
-        await fiber
-        assert order == ["d", "a", "c"]
+        async def test_is_the_calling_context_for_a_host_without_tracker_created_by_a_service_method(  # noqa: E501
+            self,
+        ):
+            root = Context()
+            await root.use(Ticker)
+            callers: list[Context] = []
+            plains: list[Plain] = []
 
-    async def test_global_listeners_are_not_tied_to_a_child_fiber_reload(self, root):
-        global_calls: list[int] = []
-        local_calls: list[int] = []
-        root.on("internal/update", self.recording(global_calls), EventOptions(global_=True))
+            def component(ctx: Context) -> None:
+                callers.append(ctx)
+                plains.append(ctx.ticker.create())
 
-        def component(ctx: Context, config: dict) -> None:
-            ctx.on("internal/update", self.recording(local_calls))
+            await root.inject(["ticker"], component)
+            plains[0].on("tick", lambda: None)
+            await expect_owner(plains[0].events, "tick", callers[0])
 
-        fiber = root.use(component, {"n": 0})
+        async def test_is_passed_to_register_as_this(self):
+            root = Context()
+            owners: list[Context] = []
 
-        await fiber
-        await fiber.update({"n": 1})
-        await fiber
-        await fiber.update({"n": 2})
-        await fiber
-        assert global_calls == [1, 2]
-        assert local_calls == [1, 2]
+            def register(ctx: Context, name, listener, options, next):
+                owners.append(ctx)
+                return next()
+
+            await root.use(Ticker, EventEmitterOptions(register=register))
+            callers: list[Context] = []
+
+            def component(ctx: Context) -> None:
+                callers.append(ctx)
+                ctx.ticker.on("tick", lambda: None)
+
+            await root.inject(["ticker"], component)
+            assert len(owners) == 1
+            assert owners[0] is callers[0]
+
+    class TestRegister:
+        async def test_replaces_the_listener_passed_to_the_default_registration(self):
+            root = Context()
+
+            def register(ctx, name, listener, options, next):
+                return next(lambda value: listener(value * 10), options)
+
+            await root.use(Ticker, EventEmitterOptions(register=register))
+            calls: list[int] = []
+            root.ticker.on("tick", lambda value: calls.append(value))
+            root.ticker.tick(1)
+            assert calls == [10]
+
+        async def test_runs_after_the_default_registration(self):
+            root = Context()
+
+            class Replay(Ticker):
+                def __init__(self, ctx: Context) -> None:
+                    def register(ctx, name, listener, options, next):
+                        dispose = next()
+                        if name != "each":
+                            return dispose
+                        try:
+                            for item in self.items:
+                                listener(item)
+                            return dispose
+                        except BaseException:
+                            dispose()
+                            raise
+
+                    super().__init__(ctx, EventEmitterOptions(register=register))
+                    self.items.extend([1, 2])
+
+            await root.use(Replay)
+            calls: list[int] = []
+            root.ticker.on("each", lambda value: calls.append(value))
+            root.ticker.events.emit("each", 3)
+            assert calls == [1, 2, 3]
+
+        async def test_calls_a_once_listener_only_for_the_first_replay_during_registration(self):
+            root = Context()
+            plains: list[Plain] = []
+
+            def register(ctx, name, listener, options, next):
+                dispose = next()
+                listener(1)
+                listener(2)
+                return dispose
+
+            def component(ctx: Context) -> None:
+                plains.append(Plain(ctx, EventEmitterOptions(register=register)))
+
+            await root.use(component)
+            calls: list[int] = []
+            plains[0].once("tick", lambda value: calls.append(value))
+            plains[0].tick(3)
+            assert calls == [1]
+
+        async def test_replaces_the_default_registration_without_calling_next(self):
+            root = Context()
+
+            def disposer() -> None: ...
+
+            await root.use(Ticker, EventEmitterOptions(register=lambda *args: disposer))
+            calls: list[int] = []
+            assert root.ticker.on("tick", lambda value: calls.append(value)) is disposer
+            root.ticker.tick(1)
+            assert calls == []
+
+    class TestDeprecatedInternalEvents:
+        HOSTS = {
+            "fiber": lambda root: root.fiber._events,
+            "components": lambda root: root._components._events,
+            "services": lambda root: root._services._events,
+        }
+
+        @pytest.mark.parametrize(
+            ("name", "host", "event"),
+            [
+                ("internal/update", "fiber", "update"),
+                ("internal/fiber", "components", "fiber"),
+                ("internal/replace", "components", "replace"),
+                ("internal/status", "components", "status"),
+                ("internal/get", "services", "get"),
+                ("internal/set", "services", "set"),
+                ("internal/service", "services", "service"),
+            ],
+        )
+        def test_forwards_name_to_the_host_event_event(self, root: Context, name, host, event):
+            host_events = TestEventEmitter.TestDeprecatedInternalEvents.HOSTS[host](root)
+            count = len(get_contexts(host_events, event))
+            root.on(name, lambda: None)
+            assert len(get_contexts(host_events, event)) == count + 1
+
+        async def test_keeps_the_global_option_of_a_forwarded_listener(self, root: Context):
+            names: list[str] = []
+            # JS: `(name) => { names.push(name) }`; the dispatch carries a `thisArg`
+            root.on(
+                "internal/service",
+                lambda this, name: names.append(name),
+                EventOptions(global_=True),
+            )
+            await root.isolate("foo").use(lambda ctx: ctx.provide("foo", {}))
+            assert "foo" in names

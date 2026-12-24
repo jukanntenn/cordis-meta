@@ -20,18 +20,19 @@ T = TypeVar("T", default=Never, covariant=True)
 
 
 class Service(Generic[T]):
-    name: str
+    """JS: ``Service``: the base class of services registered on a context."""
 
-    def __init__(self, ctx: Context, name: str | None = None) -> None:
-        if name is None:
-            name = cast("str", getattr(type(self), "provide", None))
+    def __init__(self, ctx: Context, name: str) -> None:
+        """Register this instance as the service `name` on `ctx`."""
         tracker = Tracker(associate=name, property="ctx")
 
         self.ctx = ctx
+        # the service name under which this instance is registered (JS: private, read by
+        # `filter()` and the intercept resolution)
         self.name = name
         self.tracker = tracker
 
-        self.ctx.reflect.provide(name, self, getattr(type(self), "check", None))
+        self.ctx._services.provide(name, self, getattr(type(self), "check", None))
 
     def filter(self, ctx: Context) -> bool:
         """Whether the hooks of `ctx` apply to this service, when the service is a dispatch

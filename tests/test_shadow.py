@@ -6,6 +6,8 @@ import pytest
 
 from cordis import Context, Service, Tracker
 
+from .utils import capture_errors
+
 WITHOUT_INJECT = 'cannot get property "inner" without inject'
 
 
@@ -53,6 +55,33 @@ class TestTraceableCaller:
         assert direct["caller"] is origins["outer"]
         assert direct["shadow"] is origins["inner"]
         assert direct["outerShadow"] is origins["outer"]
+
+    async def test_keeps_the_def_site_of_a_service_read_through_ctx_get(self, root: Context):
+        origins: dict[str, Context] = {}
+
+        class Inner(Service):
+            caller: Context  # provided by the traceable the method runs through
+
+            def __init__(self, ctx: Context) -> None:
+                super().__init__(ctx, "inner")
+
+            def inspect(self) -> Context:
+                return self.caller
+
+        class Outer(Service):
+            def __init__(self, ctx: Context) -> None:
+                super().__init__(ctx, "outer")
+                origins["outer"] = ctx
+
+            def inspect(self) -> Context:
+                return self.ctx.get("inner").inspect()
+
+        await root.use(Inner)
+        await root.use(Outer)
+
+        callers: list[Context] = []
+        await root.inject(["outer"], lambda ctx: callers.append(ctx.outer.inspect()))
+        assert callers[0] is origins["outer"]
 
     async def test_applies_the_service_inject_when_entered_from_root(self, root: Context):
         class Inner(Service):
@@ -269,7 +298,7 @@ class TestTraceableCaller:
                 return self.ctx.use(component)
 
         class Server(Service):
-            def __init__(self, ctx: Context, config) -> None:
+            def __init__(self, ctx: Context) -> None:
                 super().__init__(ctx, "server")
 
         injected: list[bool] = []
@@ -283,6 +312,7 @@ class TestTraceableCaller:
 
                 return ctx.inject(["server"], component)
 
+        errors = capture_errors(root)
         await root.use(Loader)
 
         async def component(ctx: Context) -> None:
@@ -293,7 +323,7 @@ class TestTraceableCaller:
         await root.inject(["loader"], component)
 
         assert injected == [True]
-        assert [message for message in root.logger.buffer if message.type == "error"] == []
+        assert len(errors) == 0
 
     async def test_keeps_the_def_site_when_a_service_derives_from_its_own_ctx(self, root: Context):
         origins: dict[str, Context] = {}

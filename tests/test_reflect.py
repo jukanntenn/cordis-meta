@@ -9,7 +9,7 @@ import pytest
 import cordis
 from cordis import Context, FiberState
 
-from .utils import capture_logs, mock
+from .utils import mock
 
 SET_WITHOUT_PROVIDE = 'cannot set property "bar" without provide'
 
@@ -73,8 +73,7 @@ class TestReflect:
         await root.use(lambda ctx: checks(ctx))
 
     async def test_service_injection(self, root: Context):
-        logs = capture_logs(root)
-        root.mixin("foo", ["bar"])
+        root._services.mixin("foo", ["bar"])
         root.provide("foo")
         root.set("foo", {"bar": 1})
 
@@ -89,9 +88,7 @@ class TestReflect:
 
         def component(ctx: Context) -> None:
             def inner(ctx: Context) -> None:
-                logs.warn.clear()
                 assert ctx.baz == 2
-                assert len(logs.warn) == 0
 
             inner_fibers.append(ctx.extend({"baz": 2}).use(inner))
 
@@ -149,7 +146,7 @@ class TestReflect:
             if fiber is fiber1 and fiber.state == FiberState.LOADING:
                 fiber2.dispose()
 
-        root.on("internal/status", on_status)
+        root._components.on("status", on_status)
 
         root.provide("foo", {})
         await fiber1

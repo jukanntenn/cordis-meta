@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from cordis import Context, Service
+from cordis import ComponentRegistry, Context, Service
 
 from .utils import Deferred, mock, promise_all, set_immediate
 
@@ -228,16 +228,21 @@ class TestServiceDisposal:
 
             fibers.append(ctx.inject(["foo"], middle))
 
-            async def last(ctx: Context) -> None:
-                timeline.append("consumer draining")
-                await gate.promise
-                timeline.append("consumer finished")
+            def last(ctx: Context):
+                # JS: `() => async () => {...}`: the gate is awaited while disposing
+                async def disposer() -> None:
+                    timeline.append("consumer draining")
+                    await gate.promise
+                    timeline.append("consumer finished")
+
+                return disposer
 
             fibers.append(ctx.inject(["bar"], last))
 
         owner = root.use(component)
         await owner
-        await promise_all(*fibers)
+        for fiber in fibers:
+            await fiber
         task = owner.dispose()
         await set_immediate()
         closed_during_drain = is_closed()
@@ -261,8 +266,8 @@ class TestServiceDisposal:
             services.is_closed,
         )
         error = RuntimeError("setup failed")
-        log = mock()
-        root.logger.error = log
+        report = mock()
+        root._components.on("error", lambda _fiber, error: report(error))
         provider = root.use(Provider)
         await provider
 
@@ -298,13 +303,19 @@ class TestServiceDisposal:
             "setup rolled back",
             "provider closed",
         ]
-        assert log.call_count == (1 if fail else 0)
+        assert report.call_count == (1 if fail else 0)
 
-    async def test_releases_dependencies_after_a_cleanup_error(self, services):
+    async def test_releases_dependencies_after_a_cleanup_error(self, services, monkeypatch):
         root, Provider, timeline = services.root, services.Provider, services.timeline
         error = RuntimeError("cleanup failed")
-        log = mock()
-        root.logger.error = log
+        # the listeners of the root fiber are removed before the error is reported
+        report = mock()
+        original = ComponentRegistry._report_error
+        monkeypatch.setattr(
+            ComponentRegistry,
+            "_report_error",
+            lambda self, fiber, error: (report(fiber, error), original(self, fiber, error))[1],
+        )
         await root.use(Provider)
 
         def component(ctx: Context):
@@ -317,28 +328,39 @@ class TestServiceDisposal:
         await root.inject(["foo"], component)
         await root.fiber.dispose()
         assert timeline == ["consumer read: open", "provider closed"]
-        assert log.calls[0].args[0] is error
+        assert report.call_count == 1
+        assert report.calls[0].args[1] is error
 
-    async def test_keeps_provider_listeners_alive_through_the_final_consumer_event(self):
+    async def test_keeps_provider_effects_alive_through_the_final_consumer_cleanup(self):
         root = Context()
-        received = mock()
+        state = {"active": False}
+        observe = mock(lambda: state["active"])
 
         def provider(ctx: Context) -> None:
             ctx.provide("foo", {})
-            ctx.on("custom-event", received)
+
+            def effect():
+                state["active"] = True
+
+                def disposer() -> None:
+                    state["active"] = False
+
+                return disposer
+
+            ctx.effect(effect)
 
         await root.use(provider)
 
         async def component(ctx: Context):
             async def disposer() -> None:
                 await set_immediate()
-                ctx.emit("custom-event")
+                observe()
 
             return disposer
 
         await root.inject(["foo"], component)
         await root.fiber.dispose()
-        assert received.call_count == 1
+        assert observe.results == [True]
 
     async def test_allows_unrelated_providers_and_sibling_effects_to_clean_up_concurrently(
         self, services
@@ -431,26 +453,6 @@ class TestServiceDisposal:
         assert closed_during_drain is False
         assert timeline == ["consumer read: open", "provider closed"]
         await owner.dispose()
-
-    async def test_keeps_an_inherited_service_accessible_to_a_child_in_a_composed_effect(self):
-        root = Context()
-        read = mock()
-        child: list = []
-
-        def component(ctx: Context) -> None:
-            ctx.provide("foo", SimpleNamespace(read=read))
-
-            def effect():
-                child.append(ctx.use(lambda ctx: lambda: ctx.foo.read()))
-                yield child[0].dispose
-
-            ctx.effect(effect)
-
-        owner = root.use(component)
-        await owner
-        await child[0]
-        await owner.dispose()
-        assert read.call_count == 1
 
     async def test_retains_an_ancestor_injection_until_its_child_finishes_cleanup(self, services):
         root, Provider, gate, timeline, is_closed = (

@@ -73,7 +73,7 @@ class TestAssociation:
 
             def __init__(self, ctx: Context) -> None:
                 super().__init__(ctx, "bar")
-                ctx.mixin("bar", {"answer": "session:answer"})
+                ctx._services.mixin("bar", {"answer": "session:answer"})
 
             def answer(self) -> int:
                 return 42
@@ -92,6 +92,7 @@ class TestAssociation:
 
             await ctx.inject(["bar"], inner)
 
+        await root.use(Foo)
         await root.inject(["foo"], component)
 
     async def test_associated_type_accessor_injection(self, root: Context):
@@ -109,8 +110,9 @@ class TestAssociation:
                 return Session(self.ctx)
 
         class Bar:
-            def __init__(self, ctx: Context, config) -> None:
-                ctx.mixin(self, {"bar": "session:bar"})
+            def __init__(self, ctx: Context) -> None:
+                ctx.provide("bar", self)
+                ctx._services.mixin("bar", {"bar": "session:bar"})
 
             @property
             def bar(self) -> int:
@@ -129,8 +131,6 @@ class TestAssociation:
             with pytest.raises(AttributeError):
                 session.bar
 
-            # `Bar` is not a service, so nothing ever provides `bar`: this fiber stays pending
-            # and its component never runs, as in the JS suite.
             def inner(ctx: Context) -> None:
                 session = ctx.foo.session()
                 assert getattr(session, "bar", None) is None

@@ -62,8 +62,8 @@ class TestStandardNamespace:
 
     async def test_exposes_services_and_mixins_in_a_plugin_namespace(self, root: Context):
         def component(ctx: Context) -> None:
-            ctx.reflect.namespace("tools")
-            ctx.mixin("tools:counter", {"read": "tools:read"})
+            ctx._services.namespace("tools")
+            ctx._services.mixin("tools:counter", {"read": "tools:read"})
 
         plugin = root.use(component)
         await plugin

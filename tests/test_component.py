@@ -4,9 +4,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from cordis import Context
+from cordis import Component, Context, FiberState
 
-from .utils import event, get_hook_snapshot, mock
+from .utils import mock
 
 
 class TestComponent:
@@ -21,11 +21,16 @@ class TestComponent:
     async def test_apply_object_component(self, root: Context):
         callback = mock()
         options = {"bar": "foo"}
-        component = SimpleNamespace(apply=callback)
+
+        def apply(ctx: Context, config) -> None:
+            callback(ctx, config)
+
+        component = Component.define(SimpleNamespace(name="test-object", apply=apply))
         await root.use(component, options)
 
         assert callback.call_count == 1
         assert callback.call_args_list[0].args[1] == options
+        assert Component.define(component) is component
 
     async def test_apply_component_through_deprecated_ctx_plugin(self, root: Context):
         callback = mock()
@@ -35,7 +40,7 @@ class TestComponent:
 
         assert callback.call_count == 1
         assert callback.call_args_list[0].args[1] == options
-        assert fiber.runtime is root.registry.get(callback)
+        assert fiber.runtime is root._components.get(callback)
 
     async def test_apply_invalid_component(self, root: Context):
         with pytest.raises(RuntimeError, match="invalid component"):
@@ -44,37 +49,6 @@ class TestComponent:
             root.use(SimpleNamespace())
         with pytest.raises(RuntimeError, match="invalid component"):
             root.use(SimpleNamespace(apply={}))
-
-    async def test_inactive_context(self, root: Context):
-        callback = mock()
-
-        def checks(ctx: Context) -> None:
-            with pytest.raises(Exception, match="inactive context"):
-                ctx.use(callback)
-            with pytest.raises(Exception, match="inactive context"):
-                ctx.effect(lambda: lambda: None)
-            with pytest.raises(Exception, match="inactive context"):
-                ctx.on("custom-event", lambda: None)
-
-        # The fiber is disposed before it loads, so the component, and with it the checks in its
-        # disposer, never run (as in the JS suite).
-        def component(ctx: Context):
-            def dispose() -> None:
-                checks(ctx)
-
-            return dispose
-
-        fiber = root.use(component)
-        await fiber.dispose()
-        assert callback.call_count == 0
-
-        # so that the checks are made all the same, on the context of a fiber that did load
-        loaded = root.use(lambda ctx: None)
-        await loaded
-        ctx = loaded.ctx
-        await loaded.dispose()
-        checks(ctx)
-        assert callback.call_count == 0
 
     async def test_context_inspect(self, root: Context):
         seen: list[str] = []
@@ -98,84 +72,62 @@ class TestComponent:
 
         assert seen == ["Context <root>", "Context <foo>", "Context <bar>", "Context <Qux>"]
 
-    def test_ctx_registry(self, root: Context):
+    def test_ctx_components(self, root: Context):
         # make coverage happy
-        root.registry.keys()
-        root.registry.values()
-        root.registry.entries()
-        root.registry.for_each(lambda runtime, key: None)
+        root._components.keys()
+        root._components.values()
+        root._components.entries()
+        root._components.for_each(lambda runtime, key: None)
 
-    async def test_nested_components(self, root: Context):
+    async def test_nested_components(self):
+        dispose = mock()
+
         async def component(ctx: Context) -> None:
-            ctx.on(event, callback)
+            ctx.effect(lambda: dispose)
 
             async def inner(ctx: Context) -> None:
-                ctx.on(event, callback)
-                await ctx.use(lambda ctx: ctx.on(event, callback))
+                ctx.effect(lambda: dispose)
+                await ctx.use(lambda ctx: ctx.effect(lambda: dispose))
 
             await ctx.use(inner)
 
-        callback = mock()
-        root.on(event, callback)
+        root = Context()
+        root.effect(lambda: dispose)
         fiber = root.use(component)
         await fiber
+        assert dispose.call_count == 0
+        assert len(list(root._components.keys())) == 3
 
-        # 4 handlers by now
-        assert callback.call_count == 0
-        assert root.registry.size == 3
-        root.emit(event)
-        assert callback.call_count == 4
-
-        # only 1 handler left
-        callback.reset_mock()
+        # the effects of the component and its descendants are reverted
         await fiber.dispose()
-        assert root.registry.size == 0
-        root.emit(event)
-        assert callback.call_count == 1
+        assert len(list(root._components.keys())) == 0
+        assert dispose.call_count == 3
 
         # subsequent calls should be noop
-        callback.reset_mock()
         await fiber.dispose()
-        assert root.registry.size == 0
-        root.emit(event)
-        assert callback.call_count == 1
+        assert len(list(root._components.keys())) == 0
+        assert dispose.call_count == 3
 
-    async def test_compare_snapshot(self, root: Context):
-        async def component(ctx: Context) -> None:
-            ctx.on(event, lambda: None)
-
-            async def inner(ctx: Context) -> None:
-                ctx.on(event, lambda: None)
-                await ctx.use(lambda ctx: ctx.on(event, lambda: None))
-
-            await ctx.use(inner)
-
-        before = get_hook_snapshot(root)
-        fiber = root.use(component)
-        await fiber
-        after = get_hook_snapshot(root)
-        await fiber.dispose()
-        assert before == get_hook_snapshot(root)
-        await root.use(component)
-        assert after == get_hook_snapshot(root)
-
-    async def test_root_dispose(self, root: Context):
+    async def test_keeps_fiber_identities_when_disposing_the_root_and_its_children(
+        self, root: Context
+    ):
         dispose = mock()
         fiber = root.use(lambda ctx: dispose)
-        assert root.fiber.uid == 0
-        assert fiber.uid == 1
+        await fiber
+        id = fiber.id
+        assert root.fiber.id == 0
+        assert id != root.fiber.id
         assert dispose.call_count == 0
-        assert root.fiber._disposables.length == 1
-        await root.fiber.dispose()
-        assert root.fiber.uid == 0
-        assert fiber.uid is None
-        assert dispose.call_count == 1
-        assert root.fiber._disposables.length == 0
-        await root.fiber.dispose()
-        assert root.fiber.uid == 0
-        assert fiber.uid is None
-        assert dispose.call_count == 1
-        assert root.fiber._disposables.length == 0
+        assert len(root.fiber.get_effects()) == 1
+        for _ in range(2):
+            await root.fiber.dispose()
+            assert root.fiber.id == 0
+            assert root.fiber.state == FiberState.ACTIVE
+            assert fiber.id == id
+            assert fiber.state == FiberState.DISPOSED
+            assert dispose.call_count == 1
+            assert len(root.fiber.get_effects()) == 0
+        assert root.use(lambda ctx: None).id != id
 
     async def test_service_init(self, root: Context):
         start = mock()

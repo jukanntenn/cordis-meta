@@ -10,19 +10,24 @@ attribute-forwarding views:
 Symbol-keyed properties become plain attributes: internal slots are underscore-prefixed
 (``_shadow``, ``_caller``...), while the protocols a user implements keep their names
 (``init``, ``check``, ``tracker``, ``filter``...). ``symbols.invoke`` is Python's ``__call__``.
+The services a context is built around, which JS keeps under ``symbols.events``,
+``symbols.services`` and ``symbols.components``, are ``_events``, ``_services`` and
+``_components``.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import enum
 import functools
 import inspect
 import math
+import traceback
 import types
-from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict, cast
 
 from typing_extensions import TypeIs
 
@@ -30,12 +35,22 @@ if TYPE_CHECKING:
     from .context import Context
 
 __all__ = [
-    "DisposableList",
+    "AbortController",
+    "AbortError",
+    "AbortSignal",
+    "Issue",
+    "PathSegment",
+    "StandardSchemaProps",
+    "StandardSchemaResult",
+    "StandardSchemaV1",
+    "SuppressedError",
     "Tracker",
+    "ValidationError",
     "call",
     "completed",
     "get_property_descriptor",
     "get_traceable",
+    "get_use_site",
     "hyphenate",
     "is_constructor",
     "is_nullable",
@@ -48,63 +63,78 @@ __all__ = [
 
 _MISSING = object()
 
+type PropertyKey = str | int
 
-class DisposableList[T]:
-    """An ordered list whose entries are removed through the disposers returned on insertion."""
 
-    def __init__(self) -> None:
-        self.sn = 0
-        self.head: dict[int, T] = {}
-        self.tail: dict[int, T] = {}
-        # JS: a WeakMap<T, number>, which lets an entry go with its key. Here the index of a value
-        # is dropped as soon as the value leaves the list, so that it does not grow without bound.
-        self.weak: dict[int, int] = {}
+class PathSegment(TypedDict):
+    key: PropertyKey
 
-    @property
-    def length(self) -> int:
-        return len(self.head) + len(self.tail)
 
-    def push(self, value: T) -> Callable[[], bool]:
-        self.sn += 1
-        sn = self.sn
-        self.tail[sn] = value
-        self.weak[id(value)] = sn
-        return lambda: self._remove(self.tail, sn, value)
+class Issue(TypedDict):
+    message: str
+    path: NotRequired[Sequence[PropertyKey | PathSegment]]
 
-    def unshift(self, value: T) -> Callable[[], bool]:
-        self.sn += 1
-        sn = -self.sn
-        self.head[sn] = value
-        self.weak[id(value)] = sn
-        return lambda: self._remove(self.head, sn, value)
 
-    def _remove(self, bucket: dict[int, T], sn: int, value: T) -> bool:
-        # The disposer holds `value`, so that no other object can take over its id meanwhile. The
-        # index may already point at a later entry, when the same value was inserted twice.
-        if self.weak.get(id(value)) == sn:
-            del self.weak[id(value)]
-        return bucket.pop(sn, _MISSING) is not _MISSING
+class StandardSchemaResult(TypedDict):
+    value: NotRequired[Any]
+    issues: NotRequired[Sequence[Issue]]
 
-    def delete(self, value: T) -> bool:
-        sn = self.weak.get(id(value))
-        if sn is None:
-            return False
-        return self._remove(self.head if sn < 0 else self.tail, sn, value)
 
-    def clear(self) -> list[T]:
-        values = list(self)
-        self.head.clear()
-        self.tail.clear()
-        self.weak.clear()
-        return values
+class StandardSchemaProps(TypedDict):
+    version: int
+    vendor: str
+    # JS: the result may be a promise, which the fiber awaits
+    validate: Callable[[Any], StandardSchemaResult | Any]
 
-    def __iter__(self) -> Iterator[T]:
-        if not self.head:
-            return iter(self.tail.values())
-        return iter([*reversed(self.head.values()), *self.tail.values()])
 
-    def __repr__(self) -> str:
-        return repr(list(self))
+# The Standard Schema V1 interface (<https://standardschema/dev>), keyed by `'~standard'`.
+type StandardSchemaV1 = Mapping[str, StandardSchemaProps]
+
+
+def format_path(path: Sequence[PropertyKey | PathSegment] | None) -> str:
+    """JS: ``formatPath()``: the path of an issue, as dotted property keys."""
+    return ".".join(map(str, ValidationError.normalize_path(path)))
+
+
+class ValidationError(TypeError):
+    """JS: ``ValidationError``: raised for a value that fails its Standard Schema validation."""
+
+    def __init__(self, issues: Sequence[Issue], message: str = "invalid config") -> None:
+        self.issues: Sequence[Issue] = issues
+        lines = []
+        for issue in issues:
+            line = f"  - {member(issue, 'message')}"
+            if member(issue, "path"):
+                line += f" (at {format_path(member(issue, 'path'))})"
+            lines.append(line)
+        super().__init__(f"{message}:\n" + "\n".join(lines))
+
+    @staticmethod
+    def is_(error: BaseException | None) -> TypeIs[ValidationError]:
+        """JS: ``ValidationError.is``."""
+        return isinstance(error, ValidationError)
+
+    @staticmethod
+    def normalize_path(
+        path: Sequence[PropertyKey | PathSegment] | None = None,
+    ) -> list[PropertyKey]:
+        """JS: ``ValidationError.normalizePath``: the plain property keys of an issue path."""
+        return [
+            member(segment, "key") if is_object(segment) else segment for segment in (path or [])
+        ]
+
+
+class SuppressedError(Exception):
+    """JS: ``SuppressedError``: an error raised while handling another error.
+
+    `error` is the newer failure, `suppressed` the one it happened during. Python has no such
+    built-in, so the class stands in for it.
+    """
+
+    def __init__(self, error: Any, suppressed: Any, message: str = "") -> None:
+        super().__init__(message)
+        self.error = error
+        self.suppressed = suppressed
 
 
 @dataclass
@@ -188,7 +218,7 @@ def call(callback: Callable[..., Any], *args: Any) -> Any:
     return callback(*args)
 
 
-def is_awaitable(value: Any) -> bool:
+def is_awaitable(value: Any) -> TypeIs[Awaitable[Any]]:
     """JS: ``isObject(value) && 'then' in value``."""
     return inspect.isawaitable(value)
 
@@ -322,8 +352,9 @@ def is_shadow(ctx: Context) -> bool:
     return "_shadow" in own_layer(ctx)
 
 
-def use_site(ctx: Context) -> Context:
-    """The context below a shadow pair, or `ctx` itself (JS: ``Object.getPrototypeOf``)."""
+def get_use_site(ctx: Context) -> Context:
+    """JS: ``getUseSite``: the use site of `ctx`, which is the context below it if `ctx` is a
+    shadow (JS: ``Object.getPrototypeOf``), or `ctx` itself."""
     if is_shadow(ctx):
         return cast("Context", object.__getattribute__(ctx, "_parent"))
     return ctx
@@ -339,6 +370,14 @@ def get_shadow(ctx: Context) -> Context | None:
 
 # The names a view defines for itself; everything else is looked up on what it wraps.
 _TRACEABLE_OWN = frozenset({"_get", "_set", "_with_ctx", "_create_shadow"})
+
+
+def _is_protocol(name: str) -> bool:
+    """Whether `name` is one of Python's protocol names (``__class__``, ``__wrapped__``...), which
+    stand for the symbol-keyed properties JS leaves untraced."""
+    return name.startswith("__") and name.endswith("__")
+
+
 _OVERLAY_OWN = frozenset({"_get", "_set"})
 
 
@@ -491,10 +530,13 @@ class Traceable:
             shadow = self._Traceable__shadow
             return shadow if shadow is not None else self._Traceable__use_site
         use_site = self._Traceable__use_site
-        if name.startswith("_"):
+        if _is_protocol(name):
             return _reflect_get(self._Traceable__target, name, receiver)
         associate = tracker.associate
-        if associate is not None and use_site.reflect.props.get(f"{associate}:{name}") is not None:
+        if (
+            associate is not None
+            and use_site._services.props.get(f"{associate}:{name}") is not None
+        ):
             result = self._Traceable__ctx._get(f"{associate}:{name}", receiver)
             # JS: a function reached this way is called as a method, so it receives its `this`
             if isinstance(result, types.FunctionType):
@@ -532,13 +574,13 @@ class Traceable:
         tracker = self._Traceable__tracker
         if name in ("original", "caller") or name == tracker.property:
             raise AttributeError(f'attribute "{name}" is read-only')
-        if name.startswith("_"):
+        if _is_protocol(name):
             _reflect_set(self._Traceable__target, name, value, receiver)
             return
         associate = tracker.associate
         if (
             associate is not None
-            and self._Traceable__use_site.reflect.props.get(f"{associate}:{name}") is not None
+            and self._Traceable__use_site._services.props.get(f"{associate}:{name}") is not None
         ):
             self._Traceable__ctx._set(f"{associate}:{name}", value, receiver)
             return
@@ -564,7 +606,8 @@ class ShadowMethod:
 
     def __call__(self, *args: Any) -> Any:
         result = self._fn(self._shadow, *args) if self._method else self._fn(*args)
-        return get_traceable(self._use_site, result)
+        # a coroutine method starts running at the call, as an async function does in JS
+        return get_traceable(self._use_site, ensure_task(result))
 
 
 def _invoke_of(raw: Any) -> Callable[..., Any] | None:
@@ -596,7 +639,7 @@ def create_traceable(ctx: Context, value: Any, tracker: Tracker) -> Traceable:
         def_site = ctx
         use_site_ = ctx
     else:
-        use_site_ = use_site(ctx)
+        use_site_ = get_use_site(ctx)
     return Traceable(value, tracker, ctx, def_site, use_site_)
 
 
@@ -607,7 +650,7 @@ def get_traceable[T](ctx: Context, value: T) -> T:
     from .context import Context
 
     if isinstance(value, Context):
-        return cast("T", use_site(value))
+        return cast("T", get_use_site(value))
     tracker = get_tracker(value)
     if tracker is None:
         return value
@@ -782,6 +825,116 @@ SIGNALS: tuple[type[BaseException], ...] = (
     KeyboardInterrupt,
     SystemExit,
 )
+
+
+def promise[T](value: T) -> asyncio.Future[T]:
+    """JS: ``Promise.resolve(value)``: what to await for `value`, be it a coroutine already running,
+    a promise or a plain result."""
+    if inspect.iscoroutine(value):
+        return cast("asyncio.Future[T]", eager(value))
+    if isinstance(value, asyncio.Future):
+        return value
+    if is_awaitable(value):
+        return cast("asyncio.Future[T]", asyncio.ensure_future(cast("Awaitable[T]", value)))
+    return resolved(value)
+
+
+# ---------------------------------------------------------------------------
+# abort
+
+
+class AbortError(Exception):
+    """JS: the ``AbortError`` a signal is aborted with when no reason is given."""
+
+
+class AbortSignal:
+    """JS: ``AbortSignal`` (MDN), reduced to what a fiber needs: ``aborted``, ``reason`` and the
+    listeners of its ``abort`` event.
+
+    An exception of a listener is reported as uncaught and does not reach the caller of
+    ``AbortController.abort()``, as with any event listener; the listeners after it still run.
+    """
+
+    def __init__(self) -> None:
+        self._aborted = False
+        self._reason: Any = None
+        self._listeners: list[Callable[[], Any]] = []
+
+    @property
+    def aborted(self) -> bool:
+        return self._aborted
+
+    @property
+    def reason(self) -> Any:
+        return self._reason
+
+    def add_event_listener(self, type: str, listener: Callable[[], Any]) -> None:
+        """JS: ``addEventListener('abort', listener)``."""
+        if type != "abort":
+            raise ValueError(f'unsupported event "{type}"')
+        self._listeners.append(listener)
+
+    def remove_event_listener(self, type: str, listener: Callable[[], Any]) -> None:
+        """JS: ``removeEventListener('abort', listener)``."""
+        with contextlib.suppress(ValueError):
+            self._listeners.remove(listener)
+
+    def throw_if_aborted(self) -> None:
+        """JS: ``throwIfAborted()``."""
+        if self._aborted:
+            raise self._reason
+
+    @staticmethod
+    def abort(reason: Any = None) -> AbortSignal:
+        """JS: ``AbortSignal.abort()``: a signal that is aborted already."""
+        controller = AbortController()
+        controller.abort(reason)
+        return controller.signal
+
+    def _abort(self, reason: Any) -> None:
+        """Dispatch the abort, once, the way the event does."""
+        if self._aborted:
+            return
+        self._aborted = True
+        self._reason = reason
+        listeners, self._listeners = self._listeners, []
+        for listener in listeners:
+            try:
+                listener()
+            except BaseException as error:
+                if isinstance(error, SIGNALS):
+                    raise
+                _report_uncaught(error)
+
+
+def _report_uncaught(error: BaseException) -> None:
+    """Report `error` as uncaught, which is what happens to the exception of an event listener: the
+    event loop handles it as it does any failure that nobody is waiting for."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:  # no event loop to report to: print it, as an uncaught exception is
+        traceback.print_exception(error)
+        return
+    loop.call_exception_handler(
+        {"message": "uncaught exception in an abort listener", "exception": error}
+    )
+
+
+class AbortController:
+    """JS: ``AbortController`` (MDN)."""
+
+    def __init__(self) -> None:
+        self._signal = AbortSignal()
+
+    @property
+    def signal(self) -> AbortSignal:
+        return self._signal
+
+    def abort(self, reason: Any = None) -> None:
+        """Abort the signal, with `reason` or the default ``AbortError``."""
+        self._signal._abort(
+            AbortError("signal is aborted without reason") if reason is None else reason
+        )
 
 
 # ---------------------------------------------------------------------------

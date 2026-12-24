@@ -1,4 +1,4 @@
-"""Port of ``packages/core/src/registry.ts``."""
+"""Port of ``packages/core/src/component.ts``."""
 
 from __future__ import annotations
 
@@ -9,19 +9,21 @@ from typing import TYPE_CHECKING, Any, Protocol, cast, overload
 
 from typing_extensions import deprecated
 
-from .fiber import Fiber, FiberOptions, StandardSchemaV1
-from .utils import SIGNALS, DisposableList, Tracker, is_object, member, with_props
+from .events import EventEmitter, EventEmitterOptions, apply_hook
+from .fiber import Fiber, FiberOptions
+from .utils import SIGNALS, StandardSchemaV1, Tracker, is_object, member, on_settled, with_props
 
 if TYPE_CHECKING:
     from .context import Context
 
 __all__ = [
     "Component",
+    "ComponentLike",
     "ComponentObject",
+    "ComponentRegistry",
     "Inject",
     "InjectSpec",
     "ObjectComponent",
-    "RegistryService",
     "Runtime",
     "is_applicable",
 ]
@@ -42,8 +44,18 @@ class ComponentObject(Protocol):
 
 
 # A function, a class or an object with an `apply` method. Any of them may also carry the static
-# members of JS ``Component.Base``: name, Config, inject, provide and intercept.
-type Component = Callable[[Context, Any], Any] | type | ComponentObject
+# members of JS ``Component.Base``: name, Config and inject.
+type ComponentLike = Callable[[Context, Any], Any] | type | ComponentObject
+
+
+class Component:
+    """The namespace of JS ``Component``. The type of the same name, i.e. what ``Context.use()``
+    accepts, is ``ComponentLike`` here."""
+
+    @staticmethod
+    def define[P](component: P) -> P:
+        """Define an object component, with its component shape preserved (JS: the identity)."""
+        return component
 
 
 def component_name(component: Any) -> str | None:
@@ -111,6 +123,8 @@ class Inject:
 
     @staticmethod
     def resolve(inject: InjectSpec | None, result: dict[str, Any] | None = None) -> dict[str, Any]:
+        """JS: ``Inject.resolve``: normalize a declaration into a plain map from service name to
+        intercept config."""
         if result is None:
             result = {}
         if not inject:
@@ -159,7 +173,8 @@ class Runtime:
 
     name: str | None
     callback: Callable[..., Any]
-    fibers: DisposableList[Fiber] = field(default_factory=DisposableList)
+    # JS: a `Set`, iterated in the order of insertion
+    fibers: dict[Fiber, None] = field(default_factory=dict)
     Config: StandardSchemaV1 | None = None
 
 
@@ -172,24 +187,58 @@ class ObjectComponent:
         self.name = name
 
 
-class RegistryService:
+class ComponentRegistry:
+    """JS: ``ComponentRegistry``, installed as ``ctx._components``: manages registered components
+    and their fibers.
+
+    Its events (JS: ``ComponentRegistry.Events``) are dispatched with ``emit``, and a listener must
+    not change the fiber's state:
+
+    - ``fiber(fiber)``: a component fiber was registered in the registry, or removed on disposal;
+    - ``replace(fiber)``: a fiber was reassigned to a replacement component, after its
+      dependencies are re-checked and before it restarts;
+    - ``status(fiber, old_state)``: a fiber transitioned to a new state;
+    - ``error(fiber, error)``: an error that cannot be thrown to a caller occurred in `fiber`,
+      such as a failed disposal or a rejected asynchronous listener. Errors thrown and promises
+      rejected by the listeners of this event are dropped.
+    """
+
     def __init__(self, ctx: Context) -> None:
         self._counter = 0
         self._internal: dict[Callable[..., Any], Runtime] = {}
-        self._aliases: dict[Callable[..., Any], Component] = {}
+        self._aliases: dict[Callable[..., Any], ComponentLike] = {}
+        self._events: EventEmitter = EventEmitter(
+            ctx, EventEmitterOptions(label="ctx[Context.components]")
+        )
         self.ctx = ctx
         self.tracker = Tracker(property="ctx", no_shadow=True)
 
-    @property
-    def counter(self) -> int:
+    def on(self, name: Any, listener: Callable[..., Any], options: Any = None):
+        """JS: mixed in by ``EventEmitter.mixin(this.prototype, '_events', ['on'])``."""
+        return self._events.on(name, listener, options)
+
+    def _report_error(self, fiber: Fiber, error: BaseException) -> None:
+        # Dispatch the `error` event without the error handling of `emit()`,
+        # which would report a failure of a listener as another `error` event.
+        _, hooks, _ = self._events._resolve(["error"])
+        for hook in hooks:
+            if hook.removed:
+                continue
+            try:
+                result = apply_hook(hook, None, [fiber, error])
+                if is_object(result):
+                    on_settled(result)
+            except BaseException as failure:
+                if isinstance(failure, SIGNALS):
+                    raise
+
+    def _allocate_id(self) -> int:
         self._counter += 1
         return self._counter
 
-    @property
-    def size(self) -> int:
-        return len(self._internal)
-
-    def resolve(self, component: Component) -> Callable[..., Any] | None:
+    def resolve(self, component: ComponentLike) -> Callable[..., Any] | None:
+        """JS: ``resolve``: the identifying executable function of `component`, or `None` if
+        `component` is invalid."""
         # component.apply may throw
         try:
             if inspect.isroutine(component) or inspect.isclass(component):
@@ -203,7 +252,7 @@ class RegistryService:
                 raise
         return None
 
-    def _forward(self, component: Component) -> tuple[Callable[..., Any], Component] | None:
+    def _forward(self, component: ComponentLike) -> tuple[Callable[..., Any], ComponentLike] | None:
         key = self.resolve(component)
         while key is not None:
             next = self._aliases.get(key)
@@ -213,7 +262,7 @@ class RegistryService:
             key = self.resolve(next)
         return None
 
-    def _create(self, callback: Callable[..., Any], component: Component) -> Runtime:
+    def _create(self, callback: Callable[..., Any], component: ComponentLike) -> Runtime:
         name = component_name(component)
         if name == "apply":
             name = None
@@ -221,20 +270,31 @@ class RegistryService:
         self._internal[callback] = runtime
         return runtime
 
-    def get(self, component: Component) -> Runtime | None:
+    def get(self, component: ComponentLike) -> Runtime | None:
+        """The runtime record for `component` (following replacement aliases), or `None` if not
+        registered."""
         forwarded = self._forward(component)
         if forwarded is None:
             return None
         return self._internal.get(forwarded[0])
 
-    def has(self, component: Component) -> bool:
+    def has(self, component: ComponentLike) -> bool:
+        """Whether `component` (or its replacement alias) has a registered runtime."""
         forwarded = self._forward(component)
         return forwarded is not None and forwarded[0] in self._internal
 
     def _unregister(self, runtime: Runtime) -> None:
         self._internal.pop(runtime.callback, None)
 
-    def replace(self, old_component: Component, new_component: Component) -> list[Fiber]:
+    def replace(self, old_component: ComponentLike, new_component: ComponentLike) -> list[Fiber]:
+        """Replace `old_component` with `new_component`.
+
+        - Reassigns and restarts all registered fibers of `old_component` under `new_component`.
+        - Redirects subsequent calls using `old_component` (such as ``ctx.use(old_component)``)
+          to `new_component`.
+
+        :return: the fibers that were reassigned.
+        """
         source = self._forward(old_component)
         if source is None:
             raise RuntimeError(
@@ -281,11 +341,16 @@ class RegistryService:
             callback(runtime, key)
 
     def inject(self, inject: InjectSpec, callback: Callable[[Context, Any], Any]) -> Fiber[None]:
+        """Run `callback` as a child component whenever all services in `inject` are available,
+        unloading and re-running it when a dependency changes.
+
+        Shorthand for ``ctx.use({ inject: deps, apply: callback })``.
+        """
         return self.use(
             ObjectComponent(inject=inject, apply=callback, name=component_name(callback))
         )
 
-    # JS: `Fiber<GetComponentInstance<P>>`: the fiber of a class component resolves to an instance
+    # JS: `Fiber<Component.Instance<P>>`: the fiber of a class component resolves to an instance
     # of it, any other fiber to nothing
     @overload
     @deprecated("Use `use()` instead.")
@@ -296,12 +361,12 @@ class RegistryService:
     @overload
     @deprecated("Use `use()` instead.")
     def plugin(
-        self, component: Component, config: Any = None, options: FiberOptions | None = None
+        self, component: ComponentLike, config: Any = None, options: FiberOptions | None = None
     ) -> Fiber[None]: ...
 
     @deprecated("Use `use()` instead.")
     def plugin(
-        self, component: Component, config: Any = None, options: FiberOptions | None = None
+        self, component: ComponentLike, config: Any = None, options: FiberOptions | None = None
     ) -> Fiber[Any]:
         return self.use(component, config, options)
 
@@ -312,12 +377,16 @@ class RegistryService:
 
     @overload
     def use(
-        self, component: Component, config: Any = None, options: FiberOptions | None = None
+        self, component: ComponentLike, config: Any = None, options: FiberOptions | None = None
     ) -> Fiber[None]: ...
 
     def use(
-        self, component: Component, config: Any = None, options: FiberOptions | None = None
+        self, component: ComponentLike, config: Any = None, options: FiberOptions | None = None
     ) -> Fiber[Any]:
+        """Instantiate `component` in the current context and return its fiber.
+
+        Awaiting the returned fiber waits until it settles; see ``Fiber.then()``.
+        """
         # check if it's a valid component
         forwarded = self._forward(component)
         if forwarded is None:
@@ -325,7 +394,7 @@ class RegistryService:
                 'invalid component, expect function or object with an "apply" method, received '
                 + js_typeof(component)
             )
-        self.ctx.fiber.assert_active()
+        self.ctx.fiber.assert_live()
 
         callback, target = forwarded
         runtime = self._internal.get(callback)

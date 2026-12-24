@@ -1,4 +1,9 @@
-"""Port of ``packages/core/src/logger.ts``."""
+"""Port of ``packages/logger/src/index.ts``, the ``@cordisjs/logger`` package.
+
+Upstream publishes the logger apart from core; here it is a module of the same distribution. Like
+upstream it is not part of a bare context: it is a component, and a context logs once it has been
+loaded with ``await ctx.use(LoggerService)``, which provides the service ``std:logger``.
+"""
 
 from __future__ import annotations
 
@@ -14,10 +19,21 @@ from dataclasses import dataclass, field, fields, replace
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
 from .fiber import AsyncDisposable
-from .service import resolve_intercept
-from .utils import SIGNALS, Tracker, hyphenate, is_object, member, on_settled, to_number, to_string
+from .service import Service
+from .utils import (
+    SIGNALS,
+    SuppressedError,
+    hyphenate,
+    is_object,
+    member,
+    on_settled,
+    to_number,
+    to_string,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from .context import Context
     from .fiber import Fiber
 
@@ -32,9 +48,6 @@ __all__ = [
     "LoggerService",
     "LoggerType",
     "Message",
-    "c16",
-    "c256",
-    "default_formatters",
 ]
 
 type LoggerType = Literal["error", "info", "warn", "debug"]
@@ -175,7 +188,7 @@ def _json(value: Any, exporter: Exporter, message: Message) -> str:
     return to_string(_stringify(value))
 
 
-default_formatters: dict[str, Formatter] = {
+_default_formatters: dict[str, Formatter] = {
     "s": lambda value, exporter, message: to_string(value),
     "d": _trunc,
     "i": _trunc,
@@ -192,48 +205,45 @@ default_formatters: dict[str, Formatter] = {
 _MESSAGE_FIELDS = frozenset(item.name for item in fields(Message))
 
 
-def expand_error(
-    value: Any,
-    visited: set[BaseException] | None = None,
-    result: list[Any] | None = None,
-) -> list[Any]:
+def expand_error(value: Any, visited: set[BaseException] | None = None) -> Iterator[Any]:
     """The values to log in place of `value` (JS: ``expandError``).
 
-    An error with a cause is logged after its cause, an aggregate after its members, and each
-    error once, which also ends a cyclic chain. A value that cannot be inspected is logged as it is.
+    An error with a cause is logged after its cause, an aggregate after its members and a
+    ``SuppressedError`` after what it suppressed, and each error once, which also ends a cyclic
+    chain. Only an error of one of those kinds is unfolded: a plain error that merely carries an
+    ``exceptions``, ``error`` or ``suppressed`` attribute is logged as it is. So is a value that
+    cannot be inspected.
     """
-    visited = visited if visited is not None else set()
-    result = result if result is not None else []
-    cause: Any = None
-    errors: list[Any] | None = None
+    if visited is None:
+        visited = set()
     try:
         if not isinstance(value, BaseException):
-            result.append(value)
-            return result
+            yield value
+            return
         # each error is logged once, which also terminates a cyclic chain
         if value in visited:
-            return result
+            return
         visited.add(value)
         cause = value.__cause__
-        if not cause:
-            members = getattr(value, "exceptions", None)
-            # copy the members, so that a failed iteration does not leave a partial result
-            if isinstance(members, (list, tuple)) and len(members):
-                errors = list(members)
+        if cause:
+            yield from expand_error(cause, visited)
+            yield value
+            return
+        # JS walks the prototype chain in search of a class named `AggregateError` or
+        # `SuppressedError`
+        for cls in type(value).__mro__:
+            if cls is BaseExceptionGroup:
+                for error in value.exceptions:
+                    yield from expand_error(error, visited)
+                return
+            if cls is SuppressedError:
+                yield from expand_error(value.suppressed, visited)
+                yield from expand_error(value.error, visited)
+                return
     except BaseException as error:
         if isinstance(error, SIGNALS):
             raise
-        result.append(value)
-        return result
-    if cause:
-        expand_error(cause, visited, result)
-        result.append(value)
-    elif errors:
-        for error in errors:
-            expand_error(error, visited, result)
-    else:
-        result.append(value)
-    return result
+    yield value
 
 
 class Logger:
@@ -253,7 +263,7 @@ class Logger:
             hash_ = ((hash_ << 3) - hash_ + ord(char) + 13) & 0xFFFFFFFF
             if hash_ >= 0x80000000:
                 hash_ -= 0x100000000
-        colors = [] if not level else c256 if level >= 2 else c16
+        colors = [] if not level else _c256 if level >= 2 else _c16
         return colors[abs(hash_) % len(colors)]
 
     @staticmethod
@@ -272,7 +282,7 @@ class Logger:
                 return "%"
             char = match.group(1)
             custom = (member(exporter, "formatters") or {}).get(char)
-            formatter = custom if custom is not None else default_formatters.get(char)
+            formatter = custom if custom is not None else _default_formatters.get(char)
             if callable(formatter):
                 value = args.pop(0) if args else None
                 return _safe_format(
@@ -283,7 +293,7 @@ class Logger:
         format = re.sub(r"%([a-zA-Z%])", replace, format)
 
         custom_o = (member(exporter, "formatters") or {}).get("o")
-        o_formatter = custom_o if custom_o is not None else default_formatters["o"]
+        o_formatter = custom_o if custom_o is not None else _default_formatters["o"]
         for arg in args:
             # JS: `typeof arg === 'object' && arg`
             if is_object(arg):
@@ -410,8 +420,8 @@ class Logger:
             logger._dispatch("error", LoggerLevel.ERROR, [value], True)
 
 
-c16 = [6, 2, 3, 4, 5, 1]
-c256 = [
+_c16 = [6, 2, 3, 4, 5, 1]
+_c256 = [
     20,
     21,
     26,
@@ -499,20 +509,37 @@ class _State:
     reported: int | None = None
 
 
-class LoggerService:
+class LoggerService(Service[Intercept]):
+    """Logging service provided as ``std:logger``.
+
+    - Callable to create a named ``Logger``, and exposes ``error``, ``warn``, ``info`` and ``debug``
+      directly using the caller fiber's derived name.
+    - Logs the errors that the component registry reports for the fibers in its isolation realm.
+    """
+
     def __init__(self, ctx: Context) -> None:
+        """The component constructor of the ``std:logger`` service."""
+        super().__init__(ctx, "std:logger")
         self.buffer_size = 1000
         self.buffer: list[Message] = []
-        self.ctx = ctx
         self._sn_message = 0
         self._sn_exporter = 0
+        # for each exporter, the serial numbers of the latest ordinary message it delivered and of
+        # the latest failure reported
         self._states: weakref.WeakKeyDictionary[Exporter, _State] = weakref.WeakKeyDictionary()
         self.exporters: dict[int, Exporter] = {}
-        self.tracker = Tracker(property="ctx", no_shadow=True)
-        # JS: `createCallable('logger', ...)` names the callable after the service
-        self.name = "logger"
 
         self.exporter(Exporter(colors=3, export=self._push))
+
+        ctx._components.on("error", self._log_reported)
+
+    def _log_reported(self, fiber: Fiber, error: BaseException) -> None:
+        """Log the errors the component registry reports in the isolation realm of this logger."""
+        if fiber.ctx._isolate.get("std:logger") is not self.ctx._isolate.get("std:logger"):
+            return
+        logger = fiber.ctx.get("std:logger")
+        if logger is not None:
+            logger.error(error)
 
     def _push(self, message: Message) -> None:
         self.buffer.append(message)
@@ -524,18 +551,24 @@ class LoggerService:
             del self.buffer[:overflow]
 
     def exporter(self, exporter: Exporter) -> AsyncDisposable[None]:
+        """Register a log exporter that is removed on unload.
+
+        :return: a disposer that removes the exporter.
+        """
+
         def effect() -> Callable[[], bool]:
             self._sn_exporter += 1
             id = self._sn_exporter
             self.exporters[id] = exporter
             return lambda: self.exporters.pop(id, None) is not None
 
-        return self.ctx.effect(effect, "ctx.logger.exporter()")
+        return self.ctx.effect(effect, "logger.exporter()")
 
     def __call__(self, name: str | None = None) -> Logger:
-        """JS: ``symbols.invoke``: the logger of the caller, optionally renamed."""
+        """JS: ``Service.invoke``: create a ``Logger`` with `name`, defaulting to the intercepted
+        name or the hyphenated fiber name of the caller."""
         caller = getattr(self, "caller", None)
-        config = resolve_intercept(self)
+        config = self.resolve_intercept()
         fiber = (caller if caller is not None else self.ctx).fiber
         if name is None:
             name = member(config, "name")
