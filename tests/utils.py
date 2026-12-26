@@ -7,11 +7,17 @@ import enum
 import functools
 import gc
 import inspect
+from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any, NamedTuple
 
-from cordis import Context, Exporter, Fiber, LoggerLevel, Message, Tracker
+from cordis import Context, EventEmitter, Fiber, Service, Tracker
 
 event = "custom-event"
+
+
+def schema(validate: Any) -> dict[str, Any]:
+    """`schema(validate)`: a Standard Schema V1 validator, for the tests."""
+    return {"~standard": {"version": 1, "vendor": "test", "validate": validate}}
 
 
 class Unhandled:
@@ -48,6 +54,35 @@ class Deferred:
     def reject(self, error: BaseException) -> None:
         if not self.promise.done():
             self.promise.set_exception(error)
+
+
+def eager[T](coro: Coroutine[Any, Any, T]) -> asyncio.Future[T]:
+    """Start a coroutine at once, as a JS async function does when called."""
+    return asyncio.eager_task_factory(asyncio.get_running_loop(), coro)
+
+
+def then(task: Awaitable[Any], callback: Callable[[], Any]) -> asyncio.Future[Any]:
+    """`Promise.resolve(task).then(() => callback())`."""
+
+    async def chained() -> Any:
+        await task
+        return callback()
+
+    return eager(chained())
+
+
+def caught(task: Awaitable[Any]) -> asyncio.Future[Any]:
+    """`Promise.resolve(task).then(() => {}, (reason) => reason)`: the reason of a failure, or
+    `None` when `task` succeeds."""
+
+    async def chain() -> Any:
+        try:
+            await task
+        except Exception as reason:
+            return reason
+        return None
+
+    return eager(chain())
 
 
 async def race(*awaitables: Any) -> Any:
@@ -130,42 +165,16 @@ async def advance(ms: float) -> None:
     await flush()
 
 
-async def run_all_timers() -> None:
-    """`vi.runAllTimersAsync()`: fire every pending timer, including those scheduled later."""
-    loop = asyncio.get_running_loop()
-    while True:
-        await flush()
-        scheduled = [handle for handle in loop._scheduled if not handle.cancelled()]  # ty: ignore[missing-attribute]
-        if not scheduled:
-            return
-        await asyncio.sleep(max(0, min(handle.when() for handle in scheduled) - loop.time()))
+class Reported(NamedTuple):
+    fiber: Fiber
+    error: Any
 
 
-class Logs:
-    """The messages that `capture_logs()` collects, by their type."""
-
-    error: list[Message]
-    warn: list[Message]
-    info: list[Message]
-    debug: list[Message]
-
-    def __init__(self) -> None:
-        self.error = []
-        self.warn = []
-        self.info = []
-        self.debug = []
-
-
-def capture_logs(ctx: Context) -> Logs:
-    """`captureLogs(ctx)`: collect the messages that `ctx` logs, grouped by their type."""
-    logs = Logs()
-    ctx.logger.exporter(
-        Exporter(
-            levels={"default": LoggerLevel.DEBUG},
-            export=lambda message: getattr(logs, message.type).append(message),
-        )
-    )
-    return logs
+def capture_errors(ctx: Context) -> list[Reported]:
+    """`captureErrors(ctx)`: collect the errors that the component registry of `ctx` reports."""
+    errors: list[Reported] = []
+    ctx._components.on("error", lambda fiber, error: errors.append(Reported(fiber, error)))
+    return errors
 
 
 @functools.cache
@@ -203,6 +212,7 @@ class Fn:
         # the name of the mocks of the JS suite
         self.__name__ = "original"
         self.calls: list[Call] = []
+        self.results: list[Any] = []
         self._implementation = implementation
         self._once: list[Any] = []
 
@@ -215,7 +225,9 @@ class Fn:
         arity = _max_arity(implementation)
         if arity is not None and arity < len(args):
             args = args[:arity]
-        return implementation(*args, **kwargs)
+        result = implementation(*args, **kwargs)
+        self.results.append(result)
+        return result
 
     @property
     def call_count(self) -> int:
@@ -227,6 +239,7 @@ class Fn:
 
     def reset_mock(self) -> None:
         self.calls.clear()
+        self.results.clear()
 
     def mock_implementation(self, implementation: Any) -> None:
         self._implementation = implementation
@@ -280,10 +293,27 @@ class Counter:
         return self.ctx.effect(effect)
 
 
-def get_hook_snapshot(ctx: Context) -> dict[str, int]:
-    result: dict[str, int] = {}
-    # every name, so that symbol-named events are visible to the leak checks
-    for name, callbacks in ctx.events._hooks.items():
-        if callbacks:
-            result[str(name)] = len(callbacks)
-    return result
+# The events of the test service `ctx.events` (JS: `Events`), unrelated to the deprecated global
+# events:
+#
+# - ``event()``
+# - ``test/value(value) -> number``
+# - ``test/cascade(value, next) -> number``
+# - ``test/async-cascade(value, next) -> Promise<number>``
+# - ``__proto__()``, ``toString()``, ``constructor()``
+
+
+class EventService(Service):
+    """A test service that hosts `Events` through the methods of an `EventEmitter` (JS:
+    `EventService`)."""
+
+    def __init__(self, ctx: Context) -> None:
+        super().__init__(ctx, "events")
+        self._events = EventEmitter(ctx)
+
+
+EventEmitter.mixin(
+    EventService,
+    "_events",
+    ["on", "once", "emit", "emit_async", "bail", "bail_async", "cascade"],
+)

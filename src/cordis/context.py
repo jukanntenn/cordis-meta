@@ -5,11 +5,13 @@ base and adds some of its own. The layers live in a ``collections.ChainMap``, wh
 always lands in the top layer, as a write to a JS object with a prototype chain does.
 
 The proxy that guards attribute access on the root context (JS: ``new Proxy(this,
-ReflectService.handler)``) is the attribute protocol of this class. Symbol-keyed properties are
+ServiceRegistry._handler)``) is the attribute protocol of this class. Symbol-keyed properties are
 attributes here: ``symbols.isolate`` is ``_isolate``, ``symbols.intercept`` is ``_intercept``,
 ``symbols.shadow`` is ``_shadow``, ``symbols.root`` is ``_root`` and ``symbols.filter`` is
 ``_filter``. All of them start with an underscore, which is also what marks a property as internal
-and exempt from the access checks.
+and exempt from the access checks. The three services a context is built around are the same kind
+of property: the event bus ``_events`` (JS: ``symbols.events``), the service registry ``_services``
+(``symbols.services``) and the component registry ``_components`` (``symbols.components``).
 """
 
 from __future__ import annotations
@@ -20,12 +22,11 @@ from typing import Any
 
 from typing_extensions import TypeIs
 
-from .events import EventsService
+from .component import ComponentRegistry
+from .events import EventEmitter, EventEmitterOptions, forward_internal
 from .fiber import Fiber
-from .logger import LoggerService
-from .reflect import RESERVED_WORDS, ReflectService, is_special_property, locate
-from .registry import RegistryService
-from .utils import get_traceable, own_layer, use_site
+from .reflect import INTERNAL_SERVICES, RESERVED_WORDS, ServiceRegistry, is_special_property, locate
+from .utils import get_traceable, get_use_site, own_layer
 
 __all__ = ["Context"]
 
@@ -44,11 +45,10 @@ class Context:
         props["_intercept"] = ChainMap({})
         props["_root"] = self
         props["fiber"] = Fiber(self, {}, {}, None)
-        props["reflect"] = ReflectService(self)
-        props["registry"] = RegistryService(self)
-        props["events"] = EventsService(self)
-        props["logger"] = LoggerService(self)
-        props["reflect"].namespace("std")
+        props["_services"] = ServiceRegistry(self)
+        props["_components"] = ComponentRegistry(self)
+        props["_events"] = EventEmitter(self, EventEmitterOptions(register=forward_internal))
+        props["_services"].namespace("std")
         props["fiber"]._disposables.clear()
 
     def __repr__(self) -> str:
@@ -70,7 +70,7 @@ class Context:
             return name in props or hasattr(type(self), name)
         if name in props or name == "constructor" or _has_member(type(self), name):
             return True
-        return bool(self.reflect.props.get(name))
+        return bool(self._services.props.get(name))
 
     @staticmethod
     def _child(parent: Context, props: dict[str, Any]) -> Context:
@@ -86,6 +86,9 @@ class Context:
         props = object.__getattribute__(self, "_props")
         if is_special_property(name):
             if name in props:
+                # the three services are traced, as a string-keyed property of the root is
+                if name in INTERNAL_SERVICES:
+                    return get_traceable(self, props[name])
                 return props[name]
             try:
                 return object.__getattribute__(self, name)
@@ -109,7 +112,7 @@ class Context:
     def _access(self, name: str, receiver: Any = None) -> Any:
         """Read a name that no context declares as a plain property (JS: the rest of `get`)."""
         error = AttributeError(f'cannot get property "{name}" without inject')
-        def_ = self.reflect.props.get(name)
+        def_ = self._services.props.get(name)
         if def_ is not None and def_.type == "accessor":
             return def_.get(self, receiver, error)
         # a fiber-less def site cannot declare `inject` at all, so it keeps the unchecked root
@@ -118,7 +121,8 @@ class Context:
         if def_site is None:
             def_site = self
         if def_site.fiber.runtime is None:
-            return self.reflect.get(name, False)
+            impl = self._services._get_impl(name, False)
+            return get_traceable(self, impl.value if impl is not None else None)
 
         def fallback() -> Any:
             result = locate(def_site, name)
@@ -128,7 +132,7 @@ class Context:
                 return get_traceable(self, result[1].value)
             raise AttributeError(f'cannot get required service "{name}" in inactive context')
 
-        return self.events.waterfall(self, "internal/get", name, error, fallback)
+        return self._services._events.cascade(self, "internal/get", name, error, fallback)
 
     def _set(self, name: str, value: Any, receiver: Any = None) -> None:
         props = object.__getattribute__(self, "_props")
@@ -136,7 +140,7 @@ class Context:
             props.maps[0][name] = value
             return
         error = AttributeError(f'cannot set property "{name}" without provide')
-        def_ = self.reflect.props.get(name)
+        def_ = self._services.props.get(name)
         if def_ is None:
             if self.fiber.runtime is None:
                 props.maps[0][name] = value
@@ -148,15 +152,15 @@ class Context:
                 raise TypeError(f'cannot set property "{name}" of {self!r} which has only a getter')
             def_.set(self, value, receiver, error)
             return
-        self.events.waterfall(
-            self, "internal/set", name, value, error, lambda: self.reflect.set(name, value, error)
+        self._services._events.cascade(
+            self, "internal/set", name, value, error, lambda: self._services.set(name, value)
         )
 
     # ------------------------------------------------------------------ public API
 
     def extend(self, meta: Mapping[str, Any] | Any = None) -> Context:
         shadow = own_layer(self).get("_shadow")
-        self_ = type(self)._child(use_site(self), dict(_entries(meta)))
+        self_ = type(self)._child(get_use_site(self), dict(_entries(meta)))
         if shadow is None:
             return self_
         return type(self)._child(self_, {"_shadow": shadow})

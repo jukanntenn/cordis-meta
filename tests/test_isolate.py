@@ -6,7 +6,7 @@ import pytest
 
 from cordis import Context, Service
 
-from .utils import event, mock, sleep
+from .utils import EventService, Symbol, capture_errors, event, mock, sleep
 
 MESSAGE = 'cannot get property "foo" without inject'
 
@@ -64,11 +64,11 @@ class TestIsolation:
         dispose = mock()
         component = SimpleNamespace(inject=["foo"], apply=lambda ctx: (callback(), dispose)[1])
 
-        await root.use(component)
+        await root.use(component).settle()
         ctx1 = root.isolate("foo")
-        await ctx1.use(component)
+        await ctx1.use(component).settle()
         ctx2 = root.isolate("foo")
-        await ctx2.use(component)
+        await ctx2.use(component).settle()
 
         dispose0 = root.provide("foo", {"bar": 100})
         assert root.foo["bar"] == 100
@@ -107,12 +107,12 @@ class TestIsolation:
         dispose = mock()
         component = SimpleNamespace(inject=["foo"], apply=lambda ctx: (callback(), dispose)[1])
 
-        label = object()
-        await root.use(component)
+        label = Symbol("test")
+        await root.use(component).settle()
         ctx1 = root.isolate("foo", label)
-        await ctx1.use(component)
+        await ctx1.use(component).settle()
         ctx2 = root.isolate("foo", label)
-        await ctx2.use(component)
+        await ctx2.use(component).settle()
         await sleep()
         assert callback.call_count == 0
 
@@ -142,21 +142,25 @@ class TestIsolation:
 
     async def test_isolated_event(self, root: Context):
         class Foo(Service):
+            inject = ["events"]
+
             def __init__(self, ctx: Context) -> None:
                 super().__init__(ctx, "foo")
-                self.ctx.emit(self, event)
+                self.ctx.events.emit(self, event)
 
+        await root.use(EventService)
         ctx = root.isolate("foo")
         outer = mock()
         inner = mock()
-        root.on(event, outer)
-        ctx.on(event, inner)
+        root.events.on(event, outer)
+        ctx.events.on(event, inner)
         await ctx.use(Foo)
 
         assert outer.call_count == 0
         assert inner.call_count == 1
 
     async def test_keeps_own_provisions_separate_from_the_injected_view(self, root: Context):
+        errors = capture_errors(root)
         root.provide("foo", SimpleNamespace(value="outer"))
 
         async def component(ctx: Context):
@@ -192,5 +196,5 @@ class TestIsolation:
         fiber = root.inject(["foo"], component)
         await fiber
         await fiber.dispose()
-        assert [message for message in root.logger.buffer if message.type == "error"] == []
+        assert len(errors) == 0
         await root.fiber.dispose()

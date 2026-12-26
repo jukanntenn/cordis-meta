@@ -1,11 +1,18 @@
 """Port of ``packages/core/tests/service.spec.ts``."""
 
-import asyncio
 from types import SimpleNamespace
 
 from cordis import Context, FiberState, Service
 
-from .utils import Counter, Deferred, capture_logs, get_hook_snapshot, mock, sleep
+from .utils import Counter, Deferred, mock, sleep
+
+
+class Reader(Service):
+    def __init__(self, ctx: Context) -> None:
+        super().__init__(ctx, "reader")
+
+    def read(self):
+        return self.ctx.get("foo")
 
 
 class Foo(Service):
@@ -43,14 +50,14 @@ def dependent(seq: list[str]):
 
 class TestService:
     async def test_pending_inject(self, root: Context):
+        gate = Deferred()
+
         class Foo(Service):
             def __init__(self, ctx: Context) -> None:
                 super().__init__(ctx, "foo")
 
             async def init(self) -> None:
-                ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-                self.ctx.on("custom-event", lambda: ready.set_result(None))
-                await ready
+                await gate.promise
 
         callback = mock()
         root.inject(["foo"], callback)
@@ -61,7 +68,7 @@ class TestService:
         await sleep()
         assert callback.call_count == 0
 
-        root.emit("custom-event")
+        gate.resolve()
         await sleep()
         assert callback.call_count == 1
 
@@ -79,19 +86,16 @@ class TestService:
             def increase(self):
                 return self.ctx.counter.increase()
 
-        logs = capture_logs(root)
         root.provide("counter")
         root.set("counter", Counter(root))
 
         await root.use(Foo)
         root.foo.increase()
         assert root.foo.value == 1
-        assert len(logs.warn) == 0
 
         def component(ctx: Context) -> None:
             root.foo.increase()
             assert ctx.foo.value == 2
-            assert len(logs.warn) == 0
 
         fiber = root.inject(["foo"], component)
         await fiber
@@ -99,7 +103,6 @@ class TestService:
         await fiber.dispose()
         root.foo.increase()
         assert root.foo.value == 3
-        assert len(logs.warn) == 0
 
     async def test_traceable_effect_without_inject(self, root: Context):
         class Foo(Service):
@@ -130,21 +133,6 @@ class TestService:
         root.foo.increase()
         assert root.foo.value == 3
 
-    async def test_compare_snapshot(self, root: Context):
-        class Probe(Service):
-            def __init__(self, ctx: Context) -> None:
-                super().__init__(ctx, "test")
-                ctx.inject(["test"], lambda ctx: None)
-
-        before = get_hook_snapshot(root)
-        fiber = root.use(Probe)
-        await fiber
-        after = get_hook_snapshot(root)
-        await fiber.dispose()
-        assert before == get_hook_snapshot(root)
-        root.use(Probe)
-        assert after == get_hook_snapshot(root)
-
     async def test_multiple_injects(self, root: Context):
         foo, bar, qux = mock(), mock(), mock()
 
@@ -173,10 +161,11 @@ class TestService:
             def init(self) -> None:
                 qux()
 
-        await root.use(Foo)
-        await root.use(Bar)
+        first = root.use(Foo)
+        second = root.use(Bar)
         await root.use(Qux)
-        await sleep()
+        await first
+        await second
         assert foo.call_count == 1
         assert bar.call_count == 1
         assert qux.call_count == 1
@@ -217,7 +206,7 @@ class TestService:
                 started.resolve()
                 await release.promise
 
-            ctx.on("internal/update", listener)
+            ctx.fiber.on("update", listener)
 
         provider = root.use(SimpleNamespace(apply=apply))
         await provider
@@ -226,7 +215,7 @@ class TestService:
         await started.promise
         assert provider.state == FiberState.UPDATING
 
-        # a strict lookup and a new consumer both see the provider
+        # a lookup and a new consumer both see the provider
         assert root.get("foo") == SimpleNamespace(value=1)
         child = root.inject(["foo"], consumer)
         await child
@@ -237,6 +226,73 @@ class TestService:
         await provider
         assert provider.state == FiberState.ACTIVE
         assert child.ctx.foo.value == 1
+        await root.fiber.dispose()
+
+    async def test_exposes_a_loading_provider_to_its_own_fiber_and_descendants_through_ctx_get(
+        self, root: Context
+    ):
+        release = Deferred()
+        seen: list = []
+
+        async def apply(ctx: Context) -> None:
+            ctx.provide("foo", SimpleNamespace(value=1))
+            seen.append(ctx.get("foo"))
+            ctx.use(lambda ctx: seen.append(ctx.get("foo")))
+            await release.promise
+
+        provider = root.use(SimpleNamespace(apply=apply))
+        await sleep()
+        assert provider.state == FiberState.LOADING
+        assert seen == [SimpleNamespace(value=1), SimpleNamespace(value=1)]
+
+        # other fibers do not see the provider before it is ready
+        assert root.get("foo") is None
+        release.resolve()
+        await root.fiber.dispose()
+
+    async def test_exposes_an_unloading_provider_to_its_dependents_through_ctx_get(
+        self, root: Context
+    ):
+        seen: list = []
+
+        def component(ctx: Context) -> None:
+            ctx.provide("foo", SimpleNamespace(value=1))
+
+        provider = root.use(component)
+        await provider
+
+        def dependent(ctx: Context) -> None:
+            def effect():
+                def disposer() -> None:
+                    seen.extend([provider.is_ready, ctx.foo, ctx.get("foo")])
+
+                return disposer
+
+            ctx.effect(effect)
+
+        dependent_fiber = root.inject(["foo"], dependent)
+        await dependent_fiber
+        await provider.dispose()
+        assert seen == [False, SimpleNamespace(value=1), SimpleNamespace(value=1)]
+
+    async def test_resolves_the_exemption_of_ctx_get_at_the_def_site_of_a_service_method(
+        self, root: Context
+    ):
+        await root.use(Reader)
+        seen: list = []
+        release = Deferred()
+
+        async def component(ctx: Context) -> None:
+            ctx.provide("foo", SimpleNamespace(value=1))
+            # the reader is neither the provider nor its descendant
+            seen.append(ctx.reader.read())
+            await release.promise
+
+        provider = root.inject(["reader"], component)
+        await sleep()
+        assert provider.state == FiberState.LOADING
+        assert seen == [None]
+        release.resolve()
         await root.fiber.dispose()
 
     async def test_dispose_dependents_before_isolated_provider(self, root: Context):
