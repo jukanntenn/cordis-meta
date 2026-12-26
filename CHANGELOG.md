@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0rc1] - 2026-12-26
+
 ### Added
 
 - `EventEmitter`, `EventEmitter.mixin()` and `EventEmitterOptions`: events that belong to a context, which owns the listeners registered through it. A fiber, the service registry, the component registry and a service of the user's own each hold an emitter and forward part of its methods to it.
@@ -23,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Follow upstream cordis `v4.0.0-rc.16`, including its logger package `@cordisjs/logger`.
+- The core is now aligned with cordis `v4.0.0-rc.16`, including its logger package `@cordisjs/logger`.
 - `ctx.use()`, `ctx.plugin()` and `ctx.inject()` return an awaitable fiber that resolves to the instance of a class component and to `None` otherwise. A fiber that is not active rejects with a `FiberError`: `PENDING` lists the missing services, `DISPOSED` is for a disposed fiber, and a failed fiber rejects with its own reason. `Fiber.then()` goes with it.
 - A fiber takes `update()` calls while it runs: an update resolves once its config is applied, the latest valid update supersedes the earlier ones, and the services of the fiber stay available while it is `UPDATING`. `Fiber.update()` takes a config only.
 - The `Config` of a component is a Standard Schema V1 validator, and it may validate asynchronously. A validator of `FiberOptions` can wrap the default step. An invalid config fails the fiber with a `ValidationError` that keeps the issues.
@@ -41,7 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `ctx.plugin()`: use `ctx.use()`.
 - `EventEmitter.parallel()`, `serial()` and `waterfall()`: use `emit_async()`, `bail_async()` and `cascade()`.
-- The global events of a context (`ctx.on()`, `ctx.once()`, `ctx.emit()`, …) and the `internal/*` events are deprecated upstream. They remain as forwards, to `ctx._events` and to the host that dispatches each internal event.
+- The global events of a context (`ctx.on()`, `ctx.once()`, `ctx.emit()`, …) and the `internal/*` events are deprecated. They remain as forwards, to `ctx._events` and to the host that dispatches each internal event.
 
 ### Removed
 
